@@ -1,0 +1,1987 @@
+import {
+  DISEASE_PRESETS,
+  TEST_PRESETS,
+  MEDICINE_PRESETS,
+  FREQUENCY_OPTIONS,
+  HOW_TO_TAKE_OPTIONS,
+  SAAS_PLANS,
+} from './data.js';
+import {
+  subscribe,
+  getState,
+  getActiveClinic,
+  getCurrentUser,
+  getClinicPatients,
+  getClinicVisits,
+  getTeamMembers,
+  getPatientById,
+  getPatientVisits,
+  bootstrapSession,
+  login,
+  registerClinic,
+  logout,
+  updateActiveClinic,
+  addTeamMember,
+  createPatient,
+  uploadPrescriptionFile,
+  createVisit,
+  toggleVisitTestStatus,
+} from './store.js';
+import {
+  escapeHtml,
+  formatDate,
+  formatDateTime,
+  formatBytes,
+  showToast,
+  buildPatientWhatsappSummary,
+  hydrateIcons,
+} from './utils.js';
+
+let currentView = 'dashboard';
+let authTab = 'login';
+let globalQuery = '';
+let visitFilter = 'all';
+
+let draft = createEmptyDraft();
+
+function createEmptyDraft(patientId = '') {
+  return {
+    patientId,
+    showQuickPatient: false,
+    quickPatient: {
+      fullName: '',
+      age: '',
+      gender: 'Male',
+      phone: '',
+      bloodGroup: 'O+',
+      allergies: '',
+    },
+    disease: '',
+    symptoms: '',
+    vitals: { bp: '', temp: '', pulse: '', spo2: '' },
+    notes: '',
+    uploadedRx: null,
+    uploadingRx: false,
+    saving: false,
+    tests: [],
+    medicines: [
+      {
+        name: '',
+        dosage: '1 Tablet',
+        frequency: FREQUENCY_OPTIONS[0],
+        howToTake: HOW_TO_TAKE_OPTIONS[0],
+        duration: '5 days',
+        notes: '',
+      },
+    ],
+  };
+}
+
+const VIEW_META = {
+  dashboard: {
+    title: 'Clinic Overview',
+    subtitle: 'Active patients, recent diagnoses, pending lab tests & uploaded prescriptions',
+  },
+  consultation: {
+    title: 'New Patient Consultation',
+    subtitle: 'Record disease, upload prescription, order lab tests & set medicine instructions',
+  },
+  patients: {
+    title: 'Patients Directory',
+    subtitle: 'Search patient records and view complete disease, test & medicine history',
+  },
+  visits: {
+    title: 'Visits & Prescriptions Log',
+    subtitle: 'Browse consultations, toggle lab test statuses, print or share Rx summaries',
+  },
+  settings: {
+    title: 'Clinic, Team & SaaS Plan',
+    subtitle: 'Manage hospital/clinic letterhead, invite doctors/staff & switch subscription tier',
+  },
+};
+
+/* ---------------- Auth Screen ---------------- */
+
+function renderAuthScreen() {
+  const screen = document.getElementById('authScreen');
+  screen.innerHTML = `
+    <div class="auth-shell">
+      <div class="auth-hero">
+        <div>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <div class="brand-logo" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </div>
+            <div>
+              <div style="font-size:20px;font-weight:800;color:#fff;">CarePulse HMS</div>
+              <div style="font-size:12px;color:#94a3b8;">Multi-Tenant Clinic &amp; Hospital SaaS</div>
+            </div>
+          </div>
+
+          <ul class="auth-feature-list">
+            <li>✓ <strong>Isolated Clinic Workspaces:</strong> Each hospital/clinic has private SQLite records &amp; encrypted session auth.</li>
+            <li>✓ <strong>Fast 60-Sec Consultation:</strong> Patient name, disease, prescription upload, required tests &amp; medicine timing.</li>
+            <li>✓ <strong>Secure File Vault:</strong> Uploaded Rx images/PDFs stored on server &amp; gated by clinic session.</li>
+            <li>✓ <strong>Print &amp; WhatsApp Ready:</strong> One-click digital prescription letterhead &amp; patient instructions.</li>
+          </ul>
+        </div>
+
+        <div class="auth-demo-box">
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#94a3b8;margin-bottom:8px;">
+            Instant Demo Clinic Logins
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-login="aarav@citycare.demo">
+              <span><strong>CityCare Clinic</strong> · Dr. Aarav Mehta</span>
+              <span class="badge badge-teal">Pro</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-login="priya@sunrise.demo">
+              <span><strong>Sunrise Hospital</strong> · Dr. Priya Nair</span>
+              <span class="badge badge-blue">Enterprise</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="auth-panel">
+        <div class="auth-tabs">
+          <button type="button" class="btn btn-sm ${authTab === 'login' ? 'btn-primary' : 'btn-secondary'}" data-auth-tab="login">
+            Sign In to Clinic
+          </button>
+          <button type="button" class="btn btn-sm ${authTab === 'register' ? 'btn-primary' : 'btn-secondary'}" data-auth-tab="register">
+            Register New Clinic / Hospital
+          </button>
+        </div>
+
+        ${
+          authTab === 'login'
+            ? `
+              <h2 style="margin:0 0 6px;font-size:20px;">Welcome back</h2>
+              <p style="margin:0 0 18px;font-size:13px;color:var(--text-muted);">Sign in with your doctor or staff credentials.</p>
+              <form id="loginForm" class="form-grid" style="grid-template-columns:1fr;">
+                <div class="field">
+                  <label for="loginEmail">Work Email</label>
+                  <input id="loginEmail" type="email" required placeholder="aarav@citycare.demo" />
+                </div>
+                <div class="field">
+                  <label for="loginPassword">Password</label>
+                  <input id="loginPassword" type="password" required placeholder="••••••••" />
+                </div>
+                <button type="submit" class="btn btn-primary" style="margin-top:4px;">Sign In</button>
+              </form>
+            `
+            : `
+              <h2 style="margin:0 0 6px;font-size:20px;">Create Clinic Workspace</h2>
+              <p style="margin:0 0 16px;font-size:13px;color:var(--text-muted);">Launch a dedicated, private workspace for your clinic or hospital.</p>
+              <form id="registerForm" class="form-grid">
+                <div class="field span-2">
+                  <label for="regClinicName">Hospital / Clinic Name *</label>
+                  <input id="regClinicName" type="text" required placeholder="e.g., Apex Care Clinic" />
+                </div>
+                <div class="field">
+                  <label for="regType">Facility Type</label>
+                  <select id="regType"><option>Clinic</option><option>Hospital</option></select>
+                </div>
+                <div class="field">
+                  <label for="regPlan">SaaS Plan</label>
+                  <select id="regPlan"><option>Starter</option><option>Pro</option><option>Enterprise</option></select>
+                </div>
+                <div class="field">
+                  <label for="regDoctorName">Doctor / Admin Name *</label>
+                  <input id="regDoctorName" type="text" required placeholder="Dr. Neha Kapoor, MD" />
+                </div>
+                <div class="field">
+                  <label for="regPhone">Clinic Phone</label>
+                  <input id="regPhone" type="tel" placeholder="+91 98..." />
+                </div>
+                <div class="field span-2">
+                  <label for="regEmail">Admin Email *</label>
+                  <input id="regEmail" type="email" required placeholder="doctor@apexclinic.com" />
+                </div>
+                <div class="field span-2">
+                  <label for="regPassword">Password (min 6 characters) *</label>
+                  <input id="regPassword" type="password" minlength="6" required placeholder="Create password" />
+                </div>
+                <div class="span-2">
+                  <button type="submit" class="btn btn-primary" style="width:100%;">Create Workspace &amp; Sign In</button>
+                </div>
+              </form>
+            `
+        }
+      </div>
+    </div>
+  `;
+
+  screen.querySelectorAll('[data-auth-tab]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      authTab = btn.dataset.authTab;
+      renderAuthScreen();
+    })
+  );
+
+  screen.querySelectorAll('[data-demo-login]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        await login(btn.dataset.demoLogin, 'demo1234');
+        draft = createEmptyDraft();
+        currentView = 'dashboard';
+        showToast('Signed in to demo workspace');
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
+  );
+
+  screen.querySelector('#loginForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await login(
+        screen.querySelector('#loginEmail').value.trim(),
+        screen.querySelector('#loginPassword').value
+      );
+      draft = createEmptyDraft();
+      currentView = 'dashboard';
+      showToast('Signed in successfully');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  screen.querySelector('#registerForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await registerClinic({
+        clinicName: screen.querySelector('#regClinicName').value.trim(),
+        type: screen.querySelector('#regType').value,
+        plan: screen.querySelector('#regPlan').value,
+        doctorName: screen.querySelector('#regDoctorName').value.trim(),
+        phone: screen.querySelector('#regPhone').value.trim(),
+        email: screen.querySelector('#regEmail').value.trim(),
+        password: screen.querySelector('#regPassword').value,
+      });
+      draft = createEmptyDraft();
+      currentView = 'dashboard';
+      showToast('Clinic workspace created!');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+/* ---------------- Sidebar & Topbar ---------------- */
+
+function renderSidebar() {
+  const clinic = getActiveClinic();
+  const user = getCurrentUser();
+  if (!clinic || !user) return;
+
+  const patients = getClinicPatients();
+  const plan = SAAS_PLANS[clinic.plan] || SAAS_PLANS.Starter;
+
+  document.getElementById('clinicWorkspaceName').textContent = clinic.name;
+  document.getElementById('clinicMeta').innerHTML = `
+    <span>${escapeHtml(user.name)} (${escapeHtml(user.role)})</span>
+    <span class="badge badge-teal">${escapeHtml(clinic.plan)}</span>
+  `;
+
+  const pct = Math.min(100, Math.round((patients.length / plan.patientLimit) * 100));
+  document.getElementById('sidebarPlanCard').innerHTML = `
+    <div class="plan-card-title">
+      <span>${escapeHtml(plan.name)}</span>
+      <span>${escapeHtml(plan.price)}</span>
+    </div>
+    <div class="plan-bar"><div class="plan-bar-fill" style="width:${Math.max(4, pct)}%"></div></div>
+    <div style="color:#94a3b8;font-size:11px;">
+      ${patients.length} / ${plan.patientLimit} patients · SQLite DB Active
+    </div>
+  `;
+
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === currentView);
+  });
+
+  const meta = VIEW_META[currentView] || VIEW_META.dashboard;
+  document.getElementById('pageTitle').textContent = meta.title;
+  document.getElementById('pageSubtitle').textContent = meta.subtitle;
+}
+
+function navigate(view, options = {}) {
+  currentView = view;
+  if (options.patientId) {
+    draft = createEmptyDraft(options.patientId);
+  }
+  document.getElementById('sidebar').classList.remove('open');
+  render();
+}
+
+/* ---------------- Dashboard View ---------------- */
+
+function renderDashboard(container) {
+  const clinic = getActiveClinic();
+  const patients = getClinicPatients();
+  const visits = getClinicVisits();
+  const query = globalQuery.trim().toLowerCase();
+
+  const filteredVisits = visits.filter((v) => {
+    if (!query) return true;
+    const p = getPatientById(v.patientId);
+    return (
+      v.disease.toLowerCase().includes(query) ||
+      (p && p.fullName.toLowerCase().includes(query)) ||
+      (p && p.phone.toLowerCase().includes(query))
+    );
+  });
+
+  const pendingTestsCount = visits.reduce(
+    (sum, v) => sum + v.tests.filter((t) => t.status !== 'Completed').length,
+    0
+  );
+  const uploadedRxCount = visits.filter((v) => Boolean(v.uploadedRx)).length;
+
+  container.innerHTML = `
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">Clinic Patients</div>
+        <div class="stat-value">${patients.length}</div>
+        <div class="stat-hint">Registered in ${escapeHtml(clinic.type)}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Total Consultations</div>
+        <div class="stat-value">${visits.length}</div>
+        <div class="stat-hint">Saved diagnoses &amp; Rx records</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Pending Lab Tests</div>
+        <div class="stat-value">${pendingTestsCount}</div>
+        <div class="stat-hint">Ordered &amp; awaiting results</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Uploaded Prescriptions</div>
+        <div class="stat-value">${uploadedRxCount}</div>
+        <div class="stat-hint">Stored securely on server</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Recent Consultations</h2>
+          <button class="btn btn-secondary btn-sm" data-action="go-visits">View All</button>
+        </div>
+        <div class="table-wrap">
+          ${
+            filteredVisits.length === 0
+              ? `<div class="empty-state">No consultations match your filter. Click <strong>+ New Consultation</strong> to record one.</div>`
+              : `<table>
+                  <thead>
+                    <tr>
+                      <th>Patient</th>
+                      <th>Disease / Diagnosis</th>
+                      <th>Tests &amp; Meds</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredVisits
+                      .slice(0, 6)
+                      .map((v) => {
+                        const p = getPatientById(v.patientId);
+                        const pendingTests = v.tests.filter((t) => t.status !== 'Completed').length;
+                        return `
+                          <tr class="clickable">
+                            <td>
+                              <strong>${escapeHtml(p ? p.fullName : 'Unknown')}</strong><br />
+                              <span style="font-size:12px;color:var(--text-muted);">${formatDate(v.visitDate)}</span>
+                            </td>
+                            <td>
+                              <div>${escapeHtml(v.disease)}</div>
+                              ${
+                                v.uploadedRx
+                                  ? `<span class="badge badge-blue" style="margin-top:4px;">Rx Attached</span>`
+                                  : ''
+                              }
+                            </td>
+                            <td>
+                              <span class="badge ${pendingTests > 0 ? 'badge-amber' : 'badge-green'}">
+                                ${v.tests.length} Test${v.tests.length === 1 ? '' : 's'}
+                              </span>
+                              <span class="badge badge-teal" style="margin-top:4px;">
+                                ${v.medicines.length} Med${v.medicines.length === 1 ? '' : 's'}
+                              </span>
+                            </td>
+                            <td>
+                              <button class="btn btn-secondary btn-sm" data-open-visit="${escapeHtml(v.id)}">View Rx</button>
+                            </td>
+                          </tr>
+                        `;
+                      })
+                      .join('')}
+                  </tbody>
+                </table>`
+          }
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Quick Patient Queue</h2>
+          <button class="btn btn-secondary btn-sm" data-action="open-add-patient">+ Add Patient</button>
+        </div>
+        <div class="card-body" style="padding:12px 16px;">
+          ${
+            patients.length === 0
+              ? `<div class="empty-state">No patients registered in this clinic yet.</div>`
+              : patients
+                  .slice(0, 6)
+                  .map((p) => {
+                    const pVisits = getPatientVisits(p.id);
+                    const lastVisit = pVisits[0];
+                    return `
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border);">
+                        <div>
+                          <div style="font-weight:600;">${escapeHtml(p.fullName)} <span style="color:var(--text-muted);font-weight:400;font-size:12.5px;">(${escapeHtml(p.age)}y · ${escapeHtml(p.gender)})</span></div>
+                          <div style="font-size:12px;color:var(--text-muted);">
+                            ${escapeHtml(p.phone)} · ${
+                      lastVisit ? `Last: ${escapeHtml(lastVisit.disease)}` : 'No visits yet'
+                    }
+                          </div>
+                        </div>
+                        <div style="display:flex;gap:6px;flex-shrink:0;">
+                          <button class="btn btn-secondary btn-sm" data-open-patient="${escapeHtml(p.id)}">History</button>
+                          <button class="btn btn-primary btn-sm" data-consult-patient="${escapeHtml(p.id)}">Consult</button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+      </div>
+    </div>
+  `;
+
+  container.querySelector('[data-action="go-visits"]')?.addEventListener('click', () => navigate('visits'));
+  container.querySelector('[data-action="open-add-patient"]')?.addEventListener('click', openAddPatientModal);
+  container.querySelectorAll('[data-open-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-open-patient]').forEach((btn) =>
+    btn.addEventListener('click', () => openPatientHistoryModal(btn.dataset.openPatient))
+  );
+  container.querySelectorAll('[data-consult-patient]').forEach((btn) =>
+    btn.addEventListener('click', () => navigate('consultation', { patientId: btn.dataset.consultPatient }))
+  );
+}
+
+/* ---------------- New Consultation View ---------------- */
+
+function renderConsultation(container) {
+  const patients = getClinicPatients();
+  if (!draft.patientId && !draft.showQuickPatient && patients.length > 0) {
+    draft.patientId = patients[0].id;
+  }
+
+  container.innerHTML = `
+    <div class="consult-layout">
+      <div>
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="step-num">1</span> Patient Details</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="toggleQuickPatientBtn">
+              ${draft.showQuickPatient ? 'Select Existing Patient' : '+ Quick Add New Patient'}
+            </button>
+          </div>
+          <div class="card-body">
+            ${
+              draft.showQuickPatient
+                ? `
+                  <div class="form-grid-3">
+                    <div class="field">
+                      <label for="qpName">Patient Full Name *</label>
+                      <input id="qpName" type="text" placeholder="e.g., Suresh Patel" value="${escapeHtml(draft.quickPatient.fullName)}" />
+                    </div>
+                    <div class="field">
+                      <label for="qpAge">Age (Years) *</label>
+                      <input id="qpAge" type="number" min="0" max="120" placeholder="e.g., 36" value="${escapeHtml(draft.quickPatient.age)}" />
+                    </div>
+                    <div class="field">
+                      <label for="qpGender">Gender</label>
+                      <select id="qpGender">
+                        ${['Male', 'Female', 'Other']
+                          .map((g) => `<option ${draft.quickPatient.gender === g ? 'selected' : ''}>${g}</option>`)
+                          .join('')}
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="qpPhone">Phone Number *</label>
+                      <input id="qpPhone" type="tel" placeholder="+91 98..." value="${escapeHtml(draft.quickPatient.phone)}" />
+                    </div>
+                    <div class="field">
+                      <label for="qpBlood">Blood Group</label>
+                      <select id="qpBlood">
+                        ${['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'Unknown']
+                          .map((bg) => `<option ${draft.quickPatient.bloodGroup === bg ? 'selected' : ''}>${bg}</option>`)
+                          .join('')}
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="qpAllergies">Allergies</label>
+                      <input id="qpAllergies" type="text" placeholder="e.g., Penicillin or None" value="${escapeHtml(draft.quickPatient.allergies)}" />
+                    </div>
+                  </div>
+                `
+                : `
+                  <div class="field">
+                    <label for="consultPatientSelect">Choose Registered Patient</label>
+                    <select id="consultPatientSelect">
+                      ${
+                        patients.length === 0
+                          ? `<option value="">No patients yet — click "+ Quick Add New Patient"</option>`
+                          : patients
+                              .map(
+                                (p) =>
+                                  `<option value="${escapeHtml(p.id)}" ${p.id === draft.patientId ? 'selected' : ''}>${escapeHtml(
+                                    p.fullName
+                                  )} (${escapeHtml(p.age)}y, ${escapeHtml(p.gender)}) — ${escapeHtml(p.phone)}</option>`
+                              )
+                              .join('')
+                      }
+                    </select>
+                  </div>
+                `
+            }
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="step-num">2</span> Disease / Diagnosis &amp; Clinical Notes</h2>
+          </div>
+          <div class="card-body">
+            <div class="form-grid">
+              <div class="field span-2">
+                <label for="diseaseInput">Disease / Diagnosis *</label>
+                <input id="diseaseInput" type="text" placeholder="e.g., Viral Fever, Type 2 Diabetes, Acute Gastritis" value="${escapeHtml(draft.disease)}" />
+                <div class="chip-row" id="diseasePresetRow">
+                  ${DISEASE_PRESETS.map(
+                    (d) => `<button type="button" class="chip" data-disease-chip="${escapeHtml(d)}">${escapeHtml(d)}</button>`
+                  ).join('')}
+                </div>
+              </div>
+              <div class="field span-2">
+                <label for="symptomsInput">Symptoms / Chief Complaints</label>
+                <input id="symptomsInput" type="text" placeholder="e.g., Fever since 2 days, headache, dry cough" value="${escapeHtml(draft.symptoms)}" />
+              </div>
+            </div>
+
+            <div class="form-grid-4" style="margin-top:12px;">
+              <div class="field">
+                <label for="vitalBp">BP (mmHg)</label>
+                <input id="vitalBp" type="text" placeholder="120/80" value="${escapeHtml(draft.vitals.bp)}" />
+              </div>
+              <div class="field">
+                <label for="vitalTemp">Temperature</label>
+                <input id="vitalTemp" type="text" placeholder="98.6°F" value="${escapeHtml(draft.vitals.temp)}" />
+              </div>
+              <div class="field">
+                <label for="vitalPulse">Pulse</label>
+                <input id="vitalPulse" type="text" placeholder="78 bpm" value="${escapeHtml(draft.vitals.pulse)}" />
+              </div>
+              <div class="field">
+                <label for="vitalSpo2">SpO2</label>
+                <input id="vitalSpo2" type="text" placeholder="99%" value="${escapeHtml(draft.vitals.spo2)}" />
+              </div>
+            </div>
+
+            <div class="field" style="margin-top:12px;">
+              <label for="notesInput">Doctor Advice / Follow-up Notes</label>
+              <textarea id="notesInput" rows="2" placeholder="e.g., Drink plenty of fluids, avoid spicy food, follow up in 5 days.">${escapeHtml(draft.notes)}</textarea>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="step-num">3</span> Upload Prescription (Saved to Clinic File Vault)</h2>
+          </div>
+          <div class="card-body">
+            <div id="rxDropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload prescription file">
+              <input id="rxFileInput" type="file" accept="image/png,image/jpeg,image/webp,.pdf" class="hidden" />
+              <div class="dropzone-title">Click to upload or drag &amp; drop prescription here</div>
+              <div class="dropzone-sub">PNG, JPG, WEBP, or PDF up to 8 MB (stored privately for your clinic only)</div>
+            </div>
+            <div id="rxUploadPreview"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="step-num">4</span> Required Lab &amp; Diagnostic Tests</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="addTestRowBtn">+ Add Custom Test</button>
+          </div>
+          <div class="card-body">
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">Quick-add common tests:</div>
+            <div class="chip-row" style="margin-bottom:14px;">
+              ${TEST_PRESETS.map(
+                (t, idx) => `<button type="button" class="chip" data-test-preset="${idx}">+ ${escapeHtml(t.name)}</button>`
+              ).join('')}
+            </div>
+            <div id="testsBuilderList" class="builder-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="step-num">5</span> Medicines &amp; How to Take Them</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="addMedRowBtn">+ Add Medicine</button>
+          </div>
+          <div class="card-body">
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">Quick-add common medicines:</div>
+            <div class="chip-row" style="margin-bottom:14px;">
+              ${MEDICINE_PRESETS.map(
+                (m, idx) => `<button type="button" class="chip" data-med-preset="${idx}">+ ${escapeHtml(m.name)}</button>`
+              ).join('')}
+            </div>
+            <div id="medsBuilderList" class="builder-list"></div>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
+          <button type="button" class="btn btn-secondary" id="resetDraftBtn">Clear Form</button>
+          <button type="button" class="btn btn-primary" id="saveConsultBtn" ${draft.saving || draft.uploadingRx ? 'disabled' : ''}>
+            ${draft.saving ? 'Saving...' : 'Save Consultation & Generate Rx'}
+          </button>
+        </div>
+      </div>
+
+      <div class="card sticky-preview">
+        <div class="card-header">
+          <h2 class="card-title">Live Rx Summary Preview</h2>
+          <span class="badge badge-teal">Auto-Updating</span>
+        </div>
+        <div class="card-body" id="livePreviewBody"></div>
+      </div>
+    </div>
+  `;
+
+  bindConsultationEvents(container);
+  renderUploadPreview();
+  renderTestsBuilder();
+  renderMedsBuilder();
+  renderLivePreview();
+}
+
+function bindConsultationEvents(container) {
+  container.querySelector('#toggleQuickPatientBtn').addEventListener('click', () => {
+    draft.showQuickPatient = !draft.showQuickPatient;
+    renderConsultation(container);
+  });
+
+  const patSelect = container.querySelector('#consultPatientSelect');
+  if (patSelect) {
+    patSelect.addEventListener('change', (e) => {
+      draft.patientId = e.target.value;
+      renderLivePreview();
+    });
+  }
+
+  if (draft.showQuickPatient) {
+    const bindQp = (id, key) => {
+      container.querySelector(id).addEventListener('input', (e) => {
+        draft.quickPatient[key] = e.target.value;
+        renderLivePreview();
+      });
+    };
+    bindQp('#qpName', 'fullName');
+    bindQp('#qpAge', 'age');
+    bindQp('#qpGender', 'gender');
+    bindQp('#qpPhone', 'phone');
+    bindQp('#qpBlood', 'bloodGroup');
+    bindQp('#qpAllergies', 'allergies');
+  }
+
+  container.querySelector('#diseaseInput').addEventListener('input', (e) => {
+    draft.disease = e.target.value;
+    renderLivePreview();
+  });
+
+  container.querySelectorAll('[data-disease-chip]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      draft.disease = btn.dataset.diseaseChip;
+      container.querySelector('#diseaseInput').value = draft.disease;
+      renderLivePreview();
+    })
+  );
+
+  container.querySelector('#symptomsInput').addEventListener('input', (e) => {
+    draft.symptoms = e.target.value;
+    renderLivePreview();
+  });
+  container.querySelector('#vitalBp').addEventListener('input', (e) => {
+    draft.vitals.bp = e.target.value;
+    renderLivePreview();
+  });
+  container.querySelector('#vitalTemp').addEventListener('input', (e) => {
+    draft.vitals.temp = e.target.value;
+    renderLivePreview();
+  });
+  container.querySelector('#vitalPulse').addEventListener('input', (e) => {
+    draft.vitals.pulse = e.target.value;
+    renderLivePreview();
+  });
+  container.querySelector('#vitalSpo2').addEventListener('input', (e) => {
+    draft.vitals.spo2 = e.target.value;
+    renderLivePreview();
+  });
+  container.querySelector('#notesInput').addEventListener('input', (e) => {
+    draft.notes = e.target.value;
+    renderLivePreview();
+  });
+
+  // Upload Prescription to Backend File Vault
+  const dropzone = container.querySelector('#rxDropzone');
+  const fileInput = container.querySelector('#rxFileInput');
+
+  const handleFile = (file) => {
+    if (!file) return;
+    const allowed = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'];
+    const mime = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '');
+    if (!allowed.includes(mime)) {
+      showToast('Please upload a PNG, JPG, WEBP, or PDF file.');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      showToast('Maximum prescription file size is 8 MB.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      draft.uploadingRx = true;
+      renderUploadPreview();
+      try {
+        const uploaded = await uploadPrescriptionFile({
+          name: file.name,
+          type: mime,
+          dataUrl: reader.result,
+        });
+        draft.uploadedRx = uploaded;
+        showToast(`Uploaded to server: ${uploaded.name}`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        draft.uploadingRx = false;
+        renderUploadPreview();
+        renderLivePreview();
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
+  dropzone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropzone.classList.add('drag-over');
+  });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'));
+  dropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('drag-over');
+    handleFile(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener('change', (e) => handleFile(e.target.files[0]));
+
+  container.querySelectorAll('[data-test-preset]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const preset = TEST_PRESETS[Number(btn.dataset.testPreset)];
+      if (!preset) return;
+      if (draft.tests.some((t) => t.name.toLowerCase() === preset.name.toLowerCase())) {
+        showToast(`${preset.name} is already added`);
+        return;
+      }
+      draft.tests.push({ name: preset.name, instructions: preset.instructions, status: 'Ordered' });
+      renderTestsBuilder();
+      renderLivePreview();
+    })
+  );
+
+  container.querySelector('#addTestRowBtn').addEventListener('click', () => {
+    draft.tests.push({ name: '', instructions: '', status: 'Ordered' });
+    renderTestsBuilder();
+    renderLivePreview();
+  });
+
+  container.querySelectorAll('[data-med-preset]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const preset = MEDICINE_PRESETS[Number(btn.dataset.medPreset)];
+      if (!preset) return;
+      if (draft.medicines.length === 1 && !draft.medicines[0].name.trim()) {
+        draft.medicines[0] = { ...preset };
+      } else {
+        draft.medicines.push({ ...preset });
+      }
+      renderMedsBuilder();
+      renderLivePreview();
+    })
+  );
+
+  container.querySelector('#addMedRowBtn').addEventListener('click', () => {
+    draft.medicines.push({
+      name: '',
+      dosage: '1 Tablet',
+      frequency: FREQUENCY_OPTIONS[0],
+      howToTake: HOW_TO_TAKE_OPTIONS[0],
+      duration: '5 days',
+      notes: '',
+    });
+    renderMedsBuilder();
+    renderLivePreview();
+  });
+
+  container.querySelector('#resetDraftBtn').addEventListener('click', () => {
+    draft = createEmptyDraft(draft.patientId);
+    renderConsultation(container);
+    showToast('Consultation form cleared');
+  });
+
+  container.querySelector('#saveConsultBtn').addEventListener('click', () => saveDraftConsultation(container));
+}
+
+function renderUploadPreview() {
+  const wrap = document.getElementById('rxUploadPreview');
+  if (!wrap) return;
+  if (draft.uploadingRx) {
+    wrap.innerHTML = `<div class="upload-preview"><strong>Uploading prescription to secure clinic storage...</strong></div>`;
+    return;
+  }
+  if (!draft.uploadedRx) {
+    wrap.innerHTML = '';
+    return;
+  }
+  const rx = draft.uploadedRx;
+  const isImg = rx.type.startsWith('image/');
+  wrap.innerHTML = `
+    <div class="upload-preview">
+      ${
+        isImg
+          ? `<img class="upload-thumb" src="${escapeHtml(rx.url)}" alt="Uploaded prescription preview" />`
+          : `<div class="upload-thumb">PDF</div>`
+      }
+      <div style="flex:1;min-width:0;">
+        <div style="font-weight:600;word-break:break-word;">${escapeHtml(rx.name)}</div>
+        <div style="font-size:12px;color:var(--text-muted);">${formatBytes(rx.size)} · Saved in Clinic File Vault</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="previewRxFileBtn">View</button>
+        <button type="button" class="btn btn-danger btn-sm" id="removeRxFileBtn">Remove</button>
+      </div>
+    </div>
+  `;
+  wrap.querySelector('#removeRxFileBtn')?.addEventListener('click', () => {
+    draft.uploadedRx = null;
+    renderUploadPreview();
+    renderLivePreview();
+  });
+  wrap.querySelector('#previewRxFileBtn')?.addEventListener('click', () => openAttachmentModal(rx));
+}
+
+function renderTestsBuilder() {
+  const list = document.getElementById('testsBuilderList');
+  if (!list) return;
+  if (draft.tests.length === 0) {
+    list.innerHTML = `<div style="font-size:13px;color:var(--text-muted);">No lab tests added yet. Click a quick-add chip above or "+ Add Custom Test".</div>`;
+    return;
+  }
+  list.innerHTML = draft.tests
+    .map(
+      (t, idx) => `
+      <div class="test-row">
+        <div class="field">
+          <label>Test Name</label>
+          <input type="text" data-test-field="name" data-idx="${idx}" placeholder="e.g., CBC, Blood Sugar" value="${escapeHtml(t.name)}" />
+        </div>
+        <div class="field">
+          <label>Patient Instructions</label>
+          <input type="text" data-test-field="instructions" data-idx="${idx}" placeholder="e.g., 12 hrs fasting" value="${escapeHtml(t.instructions)}" />
+        </div>
+        <div class="field">
+          <label>Status</label>
+          <select data-test-field="status" data-idx="${idx}">
+            <option ${t.status === 'Ordered' ? 'selected' : ''}>Ordered</option>
+            <option ${t.status === 'Completed' ? 'selected' : ''}>Completed</option>
+          </select>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm" data-remove-test="${idx}">Remove</button>
+      </div>
+    `
+    )
+    .join('');
+
+  list.querySelectorAll('[data-test-field]').forEach((input) => {
+    input.addEventListener('input', (e) => {
+      const idx = Number(e.target.dataset.idx);
+      const field = e.target.dataset.testField;
+      draft.tests[idx][field] = e.target.value;
+      renderLivePreview();
+    });
+  });
+
+  list.querySelectorAll('[data-remove-test]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      draft.tests.splice(Number(btn.dataset.removeTest), 1);
+      renderTestsBuilder();
+      renderLivePreview();
+    });
+  });
+}
+
+function renderMedsBuilder() {
+  const list = document.getElementById('medsBuilderList');
+  if (!list) return;
+  if (draft.medicines.length === 0) {
+    list.innerHTML = `<div style="font-size:13px;color:var(--text-muted);">No medicines added yet. Click "+ Add Medicine" or a quick-add medicine above.</div>`;
+    return;
+  }
+
+  list.innerHTML = draft.medicines
+    .map(
+      (m, idx) => `
+      <div class="med-row">
+        <div class="field">
+          <label>Medicine Name</label>
+          <input type="text" data-med-field="name" data-idx="${idx}" placeholder="e.g., Paracetamol 500mg" value="${escapeHtml(m.name)}" />
+        </div>
+        <div class="field">
+          <label>Dosage</label>
+          <input type="text" data-med-field="dosage" data-idx="${idx}" placeholder="1 Tablet / 5ml" value="${escapeHtml(m.dosage)}" />
+        </div>
+        <div class="field">
+          <label>Schedule (When)</label>
+          <select data-med-field="frequency" data-idx="${idx}">
+            ${FREQUENCY_OPTIONS.map(
+              (opt) => `<option ${m.frequency === opt ? 'selected' : ''}>${escapeHtml(opt)}</option>`
+            ).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>How to Take</label>
+          <select data-med-field="howToTake" data-idx="${idx}">
+            ${HOW_TO_TAKE_OPTIONS.map(
+              (opt) => `<option ${m.howToTake === opt ? 'selected' : ''}>${escapeHtml(opt)}</option>`
+            ).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>Duration</label>
+          <input type="text" data-med-field="duration" data-idx="${idx}" placeholder="5 days" value="${escapeHtml(m.duration)}" />
+        </div>
+        <button type="button" class="btn btn-danger btn-sm" data-remove-med="${idx}">✕</button>
+        <div class="field med-row-notes">
+          <input type="text" data-med-field="notes" data-idx="${idx}" placeholder="Special instruction (e.g., Complete full course, avoid milk)" value="${escapeHtml(m.notes)}" />
+        </div>
+      </div>
+    `
+    )
+    .join('');
+
+  list.querySelectorAll('[data-med-field]').forEach((input) => {
+    const handler = (e) => {
+      const idx = Number(e.target.dataset.idx);
+      const field = e.target.dataset.medField;
+      draft.medicines[idx][field] = e.target.value;
+      renderLivePreview();
+    };
+    input.addEventListener('input', handler);
+    input.addEventListener('change', handler);
+  });
+
+  list.querySelectorAll('[data-remove-med]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      draft.medicines.splice(Number(btn.dataset.removeMed), 1);
+      renderMedsBuilder();
+      renderLivePreview();
+    });
+  });
+}
+
+function renderLivePreview() {
+  const body = document.getElementById('livePreviewBody');
+  if (!body) return;
+
+  const clinic = getActiveClinic();
+  const patient = draft.showQuickPatient
+    ? {
+        fullName: draft.quickPatient.fullName || 'New Patient',
+        age: draft.quickPatient.age || '—',
+        gender: draft.quickPatient.gender || '—',
+        phone: draft.quickPatient.phone || '—',
+      }
+    : getPatientById(draft.patientId) || { fullName: 'Select Patient', age: '—', gender: '—', phone: '—' };
+
+  const validTests = draft.tests.filter((t) => t.name.trim());
+  const validMeds = draft.medicines.filter((m) => m.name.trim());
+
+  body.innerHTML = `
+    <div style="border-bottom:2px solid var(--primary);padding-bottom:8px;margin-bottom:10px;">
+      <div style="font-weight:700;color:var(--primary-ink);">${escapeHtml(clinic.name)}</div>
+      <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(clinic.doctorName)} · ${escapeHtml(clinic.specialization)}</div>
+    </div>
+
+    <div style="font-size:13px;background:var(--surface-alt);padding:9px 11px;border-radius:8px;border:1px solid var(--border);margin-bottom:10px;">
+      <strong>${escapeHtml(patient.fullName)}</strong> · ${escapeHtml(patient.age)}y, ${escapeHtml(patient.gender)}
+      <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(patient.phone)}</div>
+    </div>
+
+    <div style="margin-bottom:10px;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">Disease / Diagnosis</div>
+      <div style="font-weight:600;">${escapeHtml(draft.disease) || '<span style="color:var(--text-muted);">Not entered yet</span>'}</div>
+      ${draft.symptoms ? `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${escapeHtml(draft.symptoms)}</div>` : ''}
+    </div>
+
+    ${
+      draft.uploadedRx
+        ? `<div style="margin-bottom:10px;"><span class="badge badge-blue">Uploaded Rx: ${escapeHtml(draft.uploadedRx.name)}</span></div>`
+        : ''
+    }
+
+    <div style="margin-bottom:10px;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">Required Lab Tests (${validTests.length})</div>
+      ${
+        validTests.length === 0
+          ? `<div style="font-size:12.5px;color:var(--text-muted);">None ordered</div>`
+          : `<ul style="margin:4px 0 0 16px;padding:0;font-size:12.5px;">
+              ${validTests
+                .map(
+                  (t) =>
+                    `<li><strong>${escapeHtml(t.name)}</strong>${t.instructions ? ` — ${escapeHtml(t.instructions)}` : ''}</li>`
+                )
+                .join('')}
+            </ul>`
+      }
+    </div>
+
+    <div>
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">Medicines &amp; How to Take (${validMeds.length})</div>
+      ${
+        validMeds.length === 0
+          ? `<div style="font-size:12.5px;color:var(--text-muted);">No medicines added</div>`
+          : `<div style="display:flex;flex-direction:column;gap:6px;margin-top:5px;">
+              ${validMeds
+                .map(
+                  (m, idx) => `
+                  <div style="font-size:12.5px;padding:7px 9px;background:var(--surface-alt);border:1px solid var(--border);border-radius:7px;">
+                    <strong>${idx + 1}. ${escapeHtml(m.name)}</strong> (${escapeHtml(m.dosage)})
+                    <div style="color:var(--primary-ink);font-weight:600;margin-top:2px;">
+                      ${escapeHtml(m.frequency)} · ${escapeHtml(m.howToTake)} · ${escapeHtml(m.duration)}
+                    </div>
+                    ${m.notes ? `<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(m.notes)}</div>` : ''}
+                  </div>
+                `
+                )
+                .join('')}
+            </div>`
+      }
+    </div>
+  `;
+}
+
+async function saveDraftConsultation(container) {
+  if (draft.saving) return;
+
+  try {
+    let targetPatientId = draft.patientId;
+
+    if (draft.showQuickPatient) {
+      if (!draft.quickPatient.fullName.trim() || !draft.quickPatient.phone.trim()) {
+        showToast('Please enter patient full name and phone number.');
+        return;
+      }
+    }
+
+    if (!draft.showQuickPatient && !targetPatientId) {
+      showToast('Please select or add a patient first.');
+      return;
+    }
+
+    if (!draft.disease.trim()) {
+      showToast('Please enter the disease / diagnosis.');
+      return;
+    }
+
+    draft.saving = true;
+    renderConsultation(container);
+
+    if (draft.showQuickPatient) {
+      const createdPatient = await createPatient(draft.quickPatient);
+      targetPatientId = createdPatient.id;
+    }
+
+    const cleanTests = draft.tests
+      .filter((t) => t.name.trim())
+      .map((t) => ({ name: t.name.trim(), instructions: t.instructions.trim(), status: t.status || 'Ordered' }));
+
+    const cleanMeds = draft.medicines
+      .filter((m) => m.name.trim())
+      .map((m) => ({
+        name: m.name.trim(),
+        dosage: m.dosage.trim() || '1 Dose',
+        frequency: m.frequency,
+        howToTake: m.howToTake,
+        duration: m.duration.trim() || '5 days',
+        notes: m.notes.trim(),
+      }));
+
+    const visit = await createVisit({
+      patientId: targetPatientId,
+      disease: draft.disease,
+      symptoms: draft.symptoms,
+      vitals: draft.vitals,
+      notes: draft.notes,
+      uploadedRxId: draft.uploadedRx ? draft.uploadedRx.id : null,
+      tests: cleanTests,
+      medicines: cleanMeds,
+    });
+
+    draft = createEmptyDraft(targetPatientId);
+    showToast('Consultation saved to database!');
+    renderConsultation(container);
+    openVisitRxModal(visit.id);
+  } catch (err) {
+    draft.saving = false;
+    renderConsultation(container);
+    showToast(err.message);
+  }
+}
+
+/* ---------------- Patients Directory View ---------------- */
+
+function renderPatients(container) {
+  const patients = getClinicPatients();
+  const q = globalQuery.trim().toLowerCase();
+
+  const filtered = patients.filter((p) => {
+    if (!q) return true;
+    const pVisits = getPatientVisits(p.id);
+    const hasDisease = pVisits.some((v) => v.disease.toLowerCase().includes(q));
+    return p.fullName.toLowerCase().includes(q) || p.phone.toLowerCase().includes(q) || hasDisease;
+  });
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Registered Patients (${filtered.length})</h2>
+        <button class="btn btn-primary btn-sm" id="addPatientViewBtn">+ Add New Patient</button>
+      </div>
+      <div class="table-wrap">
+        ${
+          filtered.length === 0
+            ? `<div class="empty-state">No patients found. Click <strong>+ Add New Patient</strong> to register one.</div>`
+            : `<table>
+                <thead>
+                  <tr>
+                    <th>Patient Name</th>
+                    <th>Demographics</th>
+                    <th>Phone</th>
+                    <th>Allergies &amp; Blood</th>
+                    <th>Visits &amp; Last Disease</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered
+                    .map((p) => {
+                      const pVisits = getPatientVisits(p.id);
+                      const lastVisit = pVisits[0];
+                      return `
+                        <tr class="clickable">
+                          <td><strong>${escapeHtml(p.fullName)}</strong></td>
+                          <td>${escapeHtml(p.age)} yrs · ${escapeHtml(p.gender)}</td>
+                          <td>${escapeHtml(p.phone)}</td>
+                          <td>
+                            <span class="badge badge-slate">${escapeHtml(p.bloodGroup)}</span>
+                            <span style="font-size:12px;color:var(--text-muted);display:block;margin-top:3px;">Allergy: ${escapeHtml(p.allergies)}</span>
+                          </td>
+                          <td>
+                            <span class="badge badge-teal">${pVisits.length} Visit${pVisits.length === 1 ? '' : 's'}</span>
+                            <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">
+                              ${lastVisit ? escapeHtml(lastVisit.disease) : 'No diagnosis yet'}
+                            </div>
+                          </td>
+                          <td>
+                            <div style="display:flex;gap:6px;">
+                              <button class="btn btn-secondary btn-sm" data-open-patient="${escapeHtml(p.id)}">History</button>
+                              <button class="btn btn-primary btn-sm" data-consult-patient="${escapeHtml(p.id)}">+ Consult</button>
+                            </div>
+                          </td>
+                        </tr>
+                      `;
+                    })
+                    .join('')}
+                </tbody>
+              </table>`
+        }
+      </div>
+    </div>
+  `;
+
+  container.querySelector('#addPatientViewBtn').addEventListener('click', openAddPatientModal);
+  container.querySelectorAll('[data-open-patient]').forEach((btn) =>
+    btn.addEventListener('click', () => openPatientHistoryModal(btn.dataset.openPatient))
+  );
+  container.querySelectorAll('[data-consult-patient]').forEach((btn) =>
+    btn.addEventListener('click', () => navigate('consultation', { patientId: btn.dataset.consultPatient }))
+  );
+}
+
+/* ---------------- Visits & Rx Log View ---------------- */
+
+function renderVisits(container) {
+  const visits = getClinicVisits();
+  const q = globalQuery.trim().toLowerCase();
+
+  const filtered = visits.filter((v) => {
+    const p = getPatientById(v.patientId);
+    const matchesSearch =
+      !q ||
+      v.disease.toLowerCase().includes(q) ||
+      (p && p.fullName.toLowerCase().includes(q)) ||
+      v.medicines.some((m) => m.name.toLowerCase().includes(q)) ||
+      v.tests.some((t) => t.name.toLowerCase().includes(q));
+
+    if (!matchesSearch) return false;
+    if (visitFilter === 'rx') return Boolean(v.uploadedRx);
+    if (visitFilter === 'pendingTests') return v.tests.some((t) => t.status !== 'Completed');
+    return true;
+  });
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Consultations, Tests &amp; Prescriptions (${filtered.length})</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-sm ${visitFilter === 'all' ? 'btn-primary' : 'btn-secondary'}" data-vfilter="all">All</button>
+          <button class="btn btn-sm ${visitFilter === 'pendingTests' ? 'btn-primary' : 'btn-secondary'}" data-vfilter="pendingTests">Pending Lab Tests</button>
+          <button class="btn btn-sm ${visitFilter === 'rx' ? 'btn-primary' : 'btn-secondary'}" data-vfilter="rx">With Uploaded Rx</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        ${
+          filtered.length === 0
+            ? `<div class="empty-state">No consultation records match your filter.</div>`
+            : `<table>
+                <thead>
+                  <tr>
+                    <th>Date &amp; Patient</th>
+                    <th>Disease / Diagnosis</th>
+                    <th>Required Tests</th>
+                    <th>Medicines &amp; Instructions</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered
+                    .map((v) => {
+                      const p = getPatientById(v.patientId);
+                      return `
+                        <tr>
+                          <td>
+                            <strong>${escapeHtml(p ? p.fullName : 'Unknown')}</strong>
+                            <div style="font-size:12px;color:var(--text-muted);">${formatDateTime(v.visitDate)}</div>
+                          </td>
+                          <td>
+                            <div style="font-weight:600;">${escapeHtml(v.disease)}</div>
+                            ${
+                              v.uploadedRx
+                                ? `<button class="badge badge-blue" style="border:none;cursor:pointer;margin-top:5px;" data-view-upload="${escapeHtml(v.id)}">View Uploaded Rx</button>`
+                                : `<span style="font-size:12px;color:var(--text-muted);">Digital Rx only</span>`
+                            }
+                          </td>
+                          <td>
+                            ${
+                              v.tests.length === 0
+                                ? `<span style="color:var(--text-muted);font-size:12.5px;">None</span>`
+                                : v.tests
+                                    .map(
+                                      (t) => `
+                                      <div style="margin-bottom:4px;">
+                                        <button
+                                          class="badge ${t.status === 'Completed' ? 'badge-green' : 'badge-amber'}"
+                                          style="border:none;cursor:pointer;"
+                                          title="Click to toggle Ordered / Completed"
+                                          data-toggle-test="${escapeHtml(v.id)}::${escapeHtml(t.id)}"
+                                        >
+                                          ${escapeHtml(t.name)} · ${escapeHtml(t.status)}
+                                        </button>
+                                      </div>
+                                    `
+                                    )
+                                    .join('')
+                            }
+                          </td>
+                          <td>
+                            ${
+                              v.medicines.length === 0
+                                ? `<span style="color:var(--text-muted);font-size:12.5px;">None</span>`
+                                : v.medicines
+                                    .map(
+                                      (m) => `
+                                      <div style="font-size:12.5px;margin-bottom:4px;">
+                                        <strong>${escapeHtml(m.name)}</strong> (${escapeHtml(m.frequency)}, ${escapeHtml(m.howToTake)})
+                                      </div>
+                                    `
+                                    )
+                                    .join('')
+                            }
+                          </td>
+                          <td>
+                            <div style="display:flex;flex-direction:column;gap:5px;">
+                              <button class="btn btn-primary btn-sm" data-open-visit="${escapeHtml(v.id)}">Print / View Rx</button>
+                              <button class="btn btn-secondary btn-sm" data-copy-visit="${escapeHtml(v.id)}">Copy WhatsApp</button>
+                            </div>
+                          </td>
+                        </tr>
+                      `;
+                    })
+                    .join('')}
+                </tbody>
+              </table>`
+        }
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll('[data-vfilter]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      visitFilter = btn.dataset.vfilter;
+      renderVisits(container);
+    })
+  );
+  container.querySelectorAll('[data-open-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-copy-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => copyVisitSummary(btn.dataset.copyVisit))
+  );
+  container.querySelectorAll('[data-toggle-test]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const [visitId, testId] = btn.dataset.toggleTest.split('::');
+      try {
+        await toggleVisitTestStatus(visitId, testId);
+        showToast('Lab test status updated');
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
+  );
+  container.querySelectorAll('[data-view-upload]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const v = getClinicVisits().find((item) => item.id === btn.dataset.viewUpload);
+      if (v && v.uploadedRx) openAttachmentModal(v.uploadedRx);
+    })
+  );
+}
+
+/* ---------------- Clinic, Team & SaaS Settings View ---------------- */
+
+function renderSettings(container) {
+  const clinic = getActiveClinic();
+  const user = getCurrentUser();
+  const members = getTeamMembers();
+
+  container.innerHTML = `
+    <div class="grid-2">
+      <div>
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Hospital / Clinic Letterhead Settings</h2>
+          </div>
+          <div class="card-body">
+            <form id="clinicSettingsForm" class="form-grid">
+              <div class="field span-2">
+                <label for="setClinicName">Hospital / Clinic Name</label>
+                <input id="setClinicName" type="text" required value="${escapeHtml(clinic.name)}" />
+              </div>
+              <div class="field">
+                <label for="setClinicType">Facility Type</label>
+                <select id="setClinicType">
+                  <option ${clinic.type === 'Clinic' ? 'selected' : ''}>Clinic</option>
+                  <option ${clinic.type === 'Hospital' ? 'selected' : ''}>Hospital</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="setDoctorName">Primary Doctor Name</label>
+                <input id="setDoctorName" type="text" required value="${escapeHtml(clinic.doctorName)}" />
+              </div>
+              <div class="field">
+                <label for="setSpec">Specialization</label>
+                <input id="setSpec" type="text" value="${escapeHtml(clinic.specialization)}" />
+              </div>
+              <div class="field">
+                <label for="setReg">Medical Reg. Number</label>
+                <input id="setReg" type="text" value="${escapeHtml(clinic.regNo)}" />
+              </div>
+              <div class="field">
+                <label for="setPhone">Clinic Phone</label>
+                <input id="setPhone" type="text" value="${escapeHtml(clinic.phone)}" />
+              </div>
+              <div class="field">
+                <label for="setAddress">Clinic Address</label>
+                <input id="setAddress" type="text" value="${escapeHtml(clinic.address)}" />
+              </div>
+              <div class="span-2" style="display:flex;justify-content:flex-end;margin-top:6px;">
+                <button type="submit" class="btn btn-primary">Save Clinic Profile</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Clinic Team (${members.length})</h2>
+          </div>
+          <div class="card-body">
+            <div style="margin-bottom:14px;">
+              ${members
+                .map(
+                  (m) => `
+                  <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);">
+                    <div>
+                      <strong>${escapeHtml(m.name)}</strong>
+                      <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.email)}</div>
+                    </div>
+                    <span class="badge badge-slate">${escapeHtml(m.role)}</span>
+                  </div>
+                `
+                )
+                .join('')}
+            </div>
+
+            ${
+              user.role === 'admin'
+                ? `
+                  <form id="addMemberForm" class="form-grid">
+                    <div class="field">
+                      <label for="tmName">Doctor / Staff Name *</label>
+                      <input id="tmName" type="text" required placeholder="Dr. Sanjay Rao" />
+                    </div>
+                    <div class="field">
+                      <label for="tmRole">Role</label>
+                      <select id="tmRole"><option value="doctor">Doctor</option><option value="staff">Staff / Reception</option><option value="admin">Admin</option></select>
+                    </div>
+                    <div class="field">
+                      <label for="tmEmail">Email *</label>
+                      <input id="tmEmail" type="email" required placeholder="sanjay@clinic.com" />
+                    </div>
+                    <div class="field">
+                      <label for="tmPass">Password (min 6 chars) *</label>
+                      <input id="tmPass" type="password" minlength="6" required placeholder="Password" />
+                    </div>
+                    <div class="span-2" style="display:flex;justify-content:flex-end;">
+                      <button type="submit" class="btn btn-secondary btn-sm">+ Add Team Member</button>
+                    </div>
+                  </form>
+                `
+                : `<div style="font-size:12.5px;color:var(--text-muted);">Only clinic admins can add doctors or staff accounts.</div>`
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">SaaS Subscription Plan</h2>
+          <span class="badge badge-teal">Active: ${escapeHtml(clinic.plan)}</span>
+        </div>
+        <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
+          ${Object.entries(SAAS_PLANS)
+            .map(([key, plan]) => {
+              const isCurrent = clinic.plan === key;
+              return `
+                <div style="border:2px solid ${isCurrent ? 'var(--primary)' : 'var(--border)'};border-radius:10px;padding:13px;background:${isCurrent ? '#f0fdfa' : '#fff'};">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <div>
+                      <strong>${escapeHtml(plan.name)}</strong>
+                      <span style="margin-left:8px;color:var(--primary-ink);font-weight:700;">${escapeHtml(plan.price)}</span>
+                    </div>
+                    ${
+                      isCurrent
+                        ? `<span class="badge badge-green">Current Plan</span>`
+                        : `<button class="btn btn-secondary btn-sm" data-select-plan="${escapeHtml(key)}">Switch to ${escapeHtml(key)}</button>`
+                    }
+                  </div>
+                  <div style="font-size:12.5px;color:var(--text-muted);margin-top:6px;">
+                    ${plan.features.map((f) => `✓ ${escapeHtml(f)}`).join(' · ')}
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    </div>
+  `;
+
+  container.querySelector('#clinicSettingsForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await updateActiveClinic({
+        name: container.querySelector('#setClinicName').value.trim(),
+        type: container.querySelector('#setClinicType').value,
+        doctorName: container.querySelector('#setDoctorName').value.trim(),
+        specialization: container.querySelector('#setSpec').value.trim(),
+        regNo: container.querySelector('#setReg').value.trim(),
+        phone: container.querySelector('#setPhone').value.trim(),
+        address: container.querySelector('#setAddress').value.trim(),
+      });
+      showToast('Clinic profile saved to database');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  container.querySelector('#addMemberForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const m = await addTeamMember({
+        name: container.querySelector('#tmName').value.trim(),
+        role: container.querySelector('#tmRole').value,
+        email: container.querySelector('#tmEmail').value.trim(),
+        password: container.querySelector('#tmPass').value,
+      });
+      showToast(`Added ${m.name} to clinic team`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  container.querySelectorAll('[data-select-plan]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        await updateActiveClinic({ plan: btn.dataset.selectPlan });
+        showToast(`Switched workspace to ${btn.dataset.selectPlan} plan`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
+  );
+}
+
+/* ---------------- Modals ---------------- */
+
+function openModal(html) {
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = html;
+  root.classList.remove('hidden');
+  root.onclick = (e) => {
+    if (e.target === root) closeModal();
+  };
+  root.querySelectorAll('[data-close-modal]').forEach((btn) => btn.addEventListener('click', closeModal));
+}
+
+function closeModal() {
+  const root = document.getElementById('modalRoot');
+  root.classList.add('hidden');
+  root.innerHTML = '';
+}
+
+function openAddPatientModal() {
+  openModal(`
+    <div class="modal-card" style="max-width:560px;">
+      <div class="modal-header">
+        <strong>Register New Patient</strong>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body">
+        <form id="addPatientModalForm" class="form-grid">
+          <div class="field span-2">
+            <label for="mpName">Full Name *</label>
+            <input id="mpName" type="text" required placeholder="e.g., Meera Krishnan" />
+          </div>
+          <div class="field">
+            <label for="mpAge">Age *</label>
+            <input id="mpAge" type="number" min="0" max="120" required placeholder="32" />
+          </div>
+          <div class="field">
+            <label for="mpGender">Gender</label>
+            <select id="mpGender">
+              <option>Female</option>
+              <option>Male</option>
+              <option>Other</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="mpPhone">Phone *</label>
+            <input id="mpPhone" type="tel" required placeholder="+91 98..." />
+          </div>
+          <div class="field">
+            <label for="mpBlood">Blood Group</label>
+            <select id="mpBlood">
+              <option>O+</option><option>O-</option><option>A+</option><option>A-</option>
+              <option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>Unknown</option>
+            </select>
+          </div>
+          <div class="field span-2">
+            <label for="mpAllergies">Known Allergies</label>
+            <input id="mpAllergies" type="text" placeholder="e.g., Sulfa drugs, None known" />
+          </div>
+          <div class="span-2" style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Patient</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('addPatientModalForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const p = await createPatient({
+        fullName: document.getElementById('mpName').value,
+        age: document.getElementById('mpAge').value,
+        gender: document.getElementById('mpGender').value,
+        phone: document.getElementById('mpPhone').value,
+        bloodGroup: document.getElementById('mpBlood').value,
+        allergies: document.getElementById('mpAllergies').value,
+      });
+      closeModal();
+      showToast(`Patient ${p.fullName} saved`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+function openPatientHistoryModal(patientId) {
+  const patient = getPatientById(patientId);
+  if (!patient) return;
+  const visits = getPatientVisits(patientId);
+
+  openModal(`
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <strong>${escapeHtml(patient.fullName)}</strong>
+          <span style="font-size:12.5px;color:var(--text-muted);margin-left:8px;">
+            ${escapeHtml(patient.age)}y · ${escapeHtml(patient.gender)} · ${escapeHtml(patient.phone)} · Blood: ${escapeHtml(patient.bloodGroup)}
+          </span>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-primary btn-sm" id="modalStartConsultBtn">+ New Consultation</button>
+          <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div style="margin-bottom:14px;font-size:13px;">
+          <strong>Known Allergies:</strong> <span class="badge badge-red">${escapeHtml(patient.allergies)}</span>
+        </div>
+        ${
+          visits.length === 0
+            ? `<div class="empty-state">No consultations recorded for this patient yet.</div>`
+            : visits
+                .map(
+                  (v) => `
+                  <div style="border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;background:var(--surface-alt);">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+                      <div>
+                        <strong style="font-size:15px;">${escapeHtml(v.disease)}</strong>
+                        <div style="font-size:12px;color:var(--text-muted);">${formatDateTime(v.visitDate)}</div>
+                      </div>
+                      <button class="btn btn-secondary btn-sm" data-modal-rx="${escapeHtml(v.id)}">Print / View Rx</button>
+                    </div>
+                    ${v.symptoms ? `<div style="font-size:13px;margin-top:8px;"><strong>Symptoms:</strong> ${escapeHtml(v.symptoms)}</div>` : ''}
+                    ${
+                      v.tests.length > 0
+                        ? `<div style="font-size:13px;margin-top:8px;"><strong>Tests Required:</strong> ${v.tests
+                            .map((t) => `${escapeHtml(t.name)} (${escapeHtml(t.status)})`)
+                            .join(', ')}</div>`
+                        : ''
+                    }
+                    ${
+                      v.medicines.length > 0
+                        ? `<div style="font-size:13px;margin-top:8px;"><strong>Medicines:</strong> ${v.medicines
+                            .map((m) => `${escapeHtml(m.name)} — ${escapeHtml(m.frequency)}, ${escapeHtml(m.howToTake)}`)
+                            .join(' | ')}</div>`
+                        : ''
+                    }
+                    ${
+                      v.uploadedRx
+                        ? `<div style="margin-top:8px;"><span class="badge badge-blue">Uploaded Rx: ${escapeHtml(v.uploadedRx.name)}</span></div>`
+                        : ''
+                    }
+                  </div>
+                `
+                )
+                .join('')
+        }
+      </div>
+    </div>
+  `);
+
+  document.getElementById('modalStartConsultBtn').addEventListener('click', () => {
+    closeModal();
+    navigate('consultation', { patientId: patient.id });
+  });
+  document.querySelectorAll('[data-modal-rx]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitRxModal(btn.dataset.modalRx))
+  );
+}
+
+function openVisitRxModal(visitId) {
+  const clinic = getActiveClinic();
+  const visit = getClinicVisits().find((v) => v.id === visitId);
+  if (!visit) return;
+  const patient = getPatientById(visit.patientId) || {
+    fullName: 'Unknown Patient',
+    age: '—',
+    gender: '—',
+    phone: '—',
+    bloodGroup: '—',
+  };
+
+  openModal(`
+    <div class="modal-card">
+      <div class="modal-header no-print">
+        <strong>Digital Prescription &amp; Patient Summary</strong>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-secondary btn-sm" id="copyRxWhatsappBtn">Copy WhatsApp Text</button>
+          <button class="btn btn-primary btn-sm" id="printRxBtn">Print / Save PDF</button>
+          <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="rx-sheet">
+          <div class="rx-header">
+            <div>
+              <div class="rx-clinic-name">${escapeHtml(clinic.name)}</div>
+              <div style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(clinic.address)} · ${escapeHtml(clinic.phone)}</div>
+            </div>
+            <div style="text-align:right;">
+              <div style="font-weight:700;">${escapeHtml(clinic.doctorName)}</div>
+              <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(clinic.specialization)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">Reg: ${escapeHtml(clinic.regNo)}</div>
+            </div>
+          </div>
+
+          <div class="rx-patient-strip">
+            <div><strong>Patient:</strong> ${escapeHtml(patient.fullName)}</div>
+            <div><strong>Age / Sex:</strong> ${escapeHtml(patient.age)}y / ${escapeHtml(patient.gender)}</div>
+            <div><strong>Phone:</strong> ${escapeHtml(patient.phone)}</div>
+            <div><strong>Date:</strong> ${formatDate(visit.visitDate)}</div>
+          </div>
+
+          <div class="rx-section-title">Diagnosis / Disease</div>
+          <div style="font-size:15px;font-weight:700;">${escapeHtml(visit.disease)}</div>
+          ${visit.symptoms ? `<div style="font-size:13px;color:var(--text-muted);margin-top:3px;">Symptoms: ${escapeHtml(visit.symptoms)}</div>` : ''}
+          ${
+            visit.vitals && (visit.vitals.bp || visit.vitals.temp || visit.vitals.pulse || visit.vitals.spo2)
+              ? `<div style="font-size:12.5px;margin-top:6px;">
+                  <strong>Vitals:</strong>
+                  ${visit.vitals.bp ? `BP: ${escapeHtml(visit.vitals.bp)} · ` : ''}
+                  ${visit.vitals.temp ? `Temp: ${escapeHtml(visit.vitals.temp)} · ` : ''}
+                  ${visit.vitals.pulse ? `Pulse: ${escapeHtml(visit.vitals.pulse)} · ` : ''}
+                  ${visit.vitals.spo2 ? `SpO2: ${escapeHtml(visit.vitals.spo2)}` : ''}
+                </div>`
+              : ''
+          }
+
+          ${
+            visit.tests.length > 0
+              ? `
+                <div class="rx-section-title">Required Lab &amp; Diagnostic Tests</div>
+                <table style="border:1px solid var(--border);margin-bottom:8px;">
+                  <thead>
+                    <tr>
+                      <th>Test Name</th>
+                      <th>Preparation / Instructions</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${visit.tests
+                      .map(
+                        (t) => `
+                        <tr>
+                          <td><strong>${escapeHtml(t.name)}</strong></td>
+                          <td>${escapeHtml(t.instructions || '—')}</td>
+                          <td>${escapeHtml(t.status)}</td>
+                        </tr>
+                      `
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              `
+              : ''
+          }
+
+          <div class="rx-section-title">Rx — Medicines &amp; How to Take Them</div>
+          ${
+            visit.medicines.length === 0
+              ? `<div style="font-size:13px;color:var(--text-muted);">No digital medicines listed (see attached prescription).</div>`
+              : `<table style="border:1px solid var(--border);">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Medicine</th>
+                      <th>Dosage</th>
+                      <th>Schedule</th>
+                      <th>How to Take</th>
+                      <th>Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${visit.medicines
+                      .map(
+                        (m, idx) => `
+                        <tr>
+                          <td>${idx + 1}</td>
+                          <td>
+                            <strong>${escapeHtml(m.name)}</strong>
+                            ${m.notes ? `<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(m.notes)}</div>` : ''}
+                          </td>
+                          <td>${escapeHtml(m.dosage)}</td>
+                          <td>${escapeHtml(m.frequency)}</td>
+                          <td><strong>${escapeHtml(m.howToTake)}</strong></td>
+                          <td>${escapeHtml(m.duration)}</td>
+                        </tr>
+                      `
+                      )
+                      .join('')}
+                  </tbody>
+                </table>`
+          }
+
+          ${
+            visit.notes
+              ? `<div class="rx-section-title">Doctor Advice</div><div style="font-size:13px;">${escapeHtml(visit.notes)}</div>`
+              : ''
+          }
+
+          ${
+            visit.uploadedRx
+              ? `
+                <div class="rx-section-title">Uploaded Prescription Attachment</div>
+                <div style="font-size:12.5px;margin-bottom:6px;">File: <strong>${escapeHtml(visit.uploadedRx.name)}</strong></div>
+                ${
+                  visit.uploadedRx.type.startsWith('image/')
+                    ? `<img src="${escapeHtml(visit.uploadedRx.url)}" alt="Uploaded prescription" style="max-width:100%;max-height:360px;border:1px solid var(--border);border-radius:8px;" />`
+                    : `<a class="btn btn-secondary btn-sm" href="${escapeHtml(visit.uploadedRx.url)}" target="_blank" rel="noopener">Open Attached PDF</a>`
+                }
+              `
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('printRxBtn').addEventListener('click', () => window.print());
+  document.getElementById('copyRxWhatsappBtn').addEventListener('click', () => copyVisitSummary(visit.id));
+}
+
+function openAttachmentModal(rx) {
+  const isImg = rx.type.startsWith('image/');
+  openModal(`
+    <div class="modal-card" style="max-width:720px;">
+      <div class="modal-header">
+        <strong>Uploaded Prescription: ${escapeHtml(rx.name)}</strong>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body" style="text-align:center;">
+        ${
+          isImg
+            ? `<img src="${escapeHtml(rx.url)}" alt="Prescription preview" style="max-width:100%;max-height:72vh;border-radius:8px;border:1px solid var(--border);" />`
+            : `<iframe src="${escapeHtml(rx.url)}" title="PDF Prescription" style="width:100%;height:70vh;border:1px solid var(--border);border-radius:8px;"></iframe>`
+        }
+      </div>
+    </div>
+  `);
+}
+
+async function copyVisitSummary(visitId) {
+  const clinic = getActiveClinic();
+  const visit = getClinicVisits().find((v) => v.id === visitId);
+  if (!visit) return;
+  const patient = getPatientById(visit.patientId) || { fullName: 'Patient', age: '—', gender: '—' };
+  const text = buildPatientWhatsappSummary(clinic, patient, visit);
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('Patient instructions copied for WhatsApp / SMS!');
+  } catch {
+    showToast('Copy failed — use Print / View Rx instead.');
+  }
+}
+
+/* ---------------- Root Render & Bootstrap ---------------- */
+
+function render() {
+  const state = getState();
+  const authEl = document.getElementById('authScreen');
+  const appEl = document.getElementById('app');
+
+  if (state.loading) {
+    authEl.classList.remove('hidden');
+    appEl.classList.add('hidden');
+    authEl.innerHTML = `<div style="font-weight:600;color:var(--text-muted);">Connecting to CarePulse Workspace...</div>`;
+    return;
+  }
+
+  if (!state.user || !state.clinic) {
+    appEl.classList.add('hidden');
+    authEl.classList.remove('hidden');
+    renderAuthScreen();
+    return;
+  }
+
+  authEl.classList.add('hidden');
+  appEl.classList.remove('hidden');
+  renderSidebar();
+
+  const container = document.getElementById('mainContent');
+  if (currentView === 'dashboard') renderDashboard(container);
+  else if (currentView === 'consultation') renderConsultation(container);
+  else if (currentView === 'patients') renderPatients(container);
+  else if (currentView === 'visits') renderVisits(container);
+  else if (currentView === 'settings') renderSettings(container);
+}
+
+function init() {
+  hydrateIcons();
+
+  document.getElementById('logoutBtn').addEventListener('click', async () => {
+    await logout();
+    draft = createEmptyDraft();
+    showToast('Signed out');
+  });
+
+  document.getElementById('quickConsultBtn').addEventListener('click', () => navigate('consultation'));
+  document.getElementById('mobileMenuBtn').addEventListener('click', () => {
+    document.getElementById('sidebar').classList.toggle('open');
+  });
+
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => navigate(btn.dataset.view));
+  });
+
+  document.getElementById('globalSearchInput').addEventListener('input', (e) => {
+    globalQuery = e.target.value;
+    if (currentView === 'consultation' || currentView === 'settings') {
+      currentView = 'visits';
+    }
+    render();
+  });
+
+  subscribe(() => render());
+  bootstrapSession();
+}
+
+init();

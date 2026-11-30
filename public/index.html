@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CarePulse HMS — Clinic &amp; Hospital SaaS</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Auth Screen (Shown when signed out) -->
+  <div id="authScreen" class="auth-screen hidden"></div>
+
+  <!-- Authenticated SaaS Workspace -->
+  <div id="app" class="app-shell hidden">
+    <aside class="sidebar no-print" id="sidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">CarePulse</div>
+          <div class="brand-tag">Hospital &amp; Clinic SaaS</div>
+        </div>
+      </div>
+
+      <!-- Authenticated Clinic Workspace Box -->
+      <div class="tenant-box">
+        <div class="tenant-label">Signed-In Workspace</div>
+        <div id="clinicWorkspaceName" class="workspace-name">—</div>
+        <div id="clinicMeta" class="tenant-meta"></div>
+        <button id="logoutBtn" class="btn btn-secondary btn-sm logout-btn">Sign Out / Switch Clinic</button>
+      </div>
+
+      <nav class="nav" aria-label="Primary Navigation">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon" data-icon="grid"></span>
+          <span>Overview</span>
+        </button>
+        <button class="nav-item" data-view="consultation">
+          <span class="nav-icon" data-icon="stethoscope"></span>
+          <span>New Consultation</span>
+          <span class="nav-pill">Rx</span>
+        </button>
+        <button class="nav-item" data-view="patients">
+          <span class="nav-icon" data-icon="users"></span>
+          <span>Patients</span>
+        </button>
+        <button class="nav-item" data-view="visits">
+          <span class="nav-icon" data-icon="fileText"></span>
+          <span>Visits &amp; Rx Log</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon" data-icon="settings"></span>
+          <span>Clinic, Team &amp; Plan</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="plan-card" id="sidebarPlanCard"></div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar no-print">
+        <div class="topbar-left">
+          <button id="mobileMenuBtn" class="icon-btn mobile-only" aria-label="Toggle menu">☰</button>
+          <div>
+            <h1 id="pageTitle" class="page-title">Overview</h1>
+            <p id="pageSubtitle" class="page-subtitle">Manage patients, diagnoses, prescriptions, lab tests &amp; medicine schedules</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <div class="global-search">
+            <input id="globalSearchInput" type="search" placeholder="Search patient, disease, phone..." aria-label="Global search" />
+          </div>
+          <button id="quickConsultBtn" class="btn btn-primary">+ New Consultation</button>
+        </div>
+      </header>
+
+      <main id="mainContent" class="main-content" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="modalRoot" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+  <div id="toastRoot" class="toast-root no-print" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
