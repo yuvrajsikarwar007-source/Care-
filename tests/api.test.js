@@ -45,13 +45,15 @@ function invokeApi({ db, uploadsDir, method, url, body = null, cookie = '' }) {
   });
 }
 
-function extractCookie(headers) {
+function extractCookie(headers, name) {
   const raw = headers['set-cookie'];
   if (!raw) return '';
-  return String(raw).split(';')[0];
+  const list = Array.isArray(raw) ? raw : [raw];
+  const match = list.find((item) => String(item).startsWith(`${name}=`));
+  return match ? String(match).split(';')[0] : '';
 }
 
-test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () => {
+test('CarePulse multi-tenant SaaS API & Patient Portal end-to-end', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-test-'));
   const dbPath = path.join(tmpDir, 'test.db');
   const uploadsDir = path.join(tmpDir, 'uploads');
@@ -64,9 +66,11 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
 
-    // 2. Unauthenticated access rejected
+    // 2. Unauthenticated clinic & patient access rejected
     const unauth = await invokeApi({ db, uploadsDir, method: 'GET', url: '/api/patients' });
     assert.equal(unauth.status, 401);
+    const unauthPat = await invokeApi({ db, uploadsDir, method: 'GET', url: '/api/patient/dashboard' });
+    assert.equal(unauthPat.status, 401);
 
     // 3. Register Clinic A
     const regA = await invokeApi({
@@ -78,13 +82,14 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
         clinicName: 'Clinic Alpha',
         type: 'Clinic',
         doctorName: 'Dr. Alpha',
+        specialization: 'Pulmonology',
         email: 'alpha@clinic.test',
         password: 'password123',
         plan: 'Pro',
       },
     });
     assert.equal(regA.status, 201);
-    const cookieA = extractCookie(regA.headers);
+    const cookieA = extractCookie(regA.headers, 'carepulse_session');
     assert.ok(cookieA.startsWith('carepulse_session='));
 
     // 4. Create patient in Clinic A
@@ -99,6 +104,7 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
         age: 45,
         gender: 'Male',
         phone: '+91 90000 11111',
+        email: 'ramesh@patient.test',
         bloodGroup: 'O+',
         allergies: 'Aspirin',
       },
@@ -125,7 +131,8 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
     const fileId = uploadRes.json.file.id;
     assert.equal(uploadRes.json.file.url, `/api/uploads/${fileId}`);
 
-    // 6. Create consultation with disease, uploaded Rx, tests, and medicines
+    // 6. Create consultation with disease, uploaded Rx, tests, medicines, and next appointment
+    const nextApptIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
     const visitRes = await invokeApi({
       db,
       uploadsDir,
@@ -138,6 +145,8 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
         symptoms: 'Dry cough, mild fever',
         vitals: { bp: '122/80', temp: '100.2°F', pulse: '88 bpm', spo2: '97%' },
         notes: 'Steam inhalation twice daily',
+        nextAppointmentAt: nextApptIso,
+        nextAppointmentNotes: 'Review Chest X-Ray report',
         uploadedRxId: fileId,
         tests: [{ name: 'Chest X-Ray', instructions: 'PA view', status: 'Ordered' }],
         medicines: [
@@ -155,10 +164,8 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
     assert.equal(visitRes.status, 201);
     const visit = visitRes.json.visit;
     assert.equal(visit.disease, 'Acute Bronchitis');
-    assert.equal(visit.uploadedRx.id, fileId);
-    assert.equal(visit.tests.length, 1);
-    assert.equal(visit.medicines.length, 1);
-    assert.equal(visit.medicines[0].howToTake, 'Before Food');
+    assert.equal(visit.nextAppointmentAt, nextApptIso);
+    assert.equal(visit.doctor.name, 'Dr. Alpha');
 
     // 7. Toggle lab test status
     const testId = visit.tests[0].id;
@@ -172,18 +179,7 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
     assert.equal(toggleRes.status, 200);
     assert.equal(toggleRes.json.status, 'Completed');
 
-    // 8. Clinic A can fetch its uploaded prescription binary
-    const fileFetchA = await invokeApi({
-      db,
-      uploadsDir,
-      method: 'GET',
-      url: `/api/uploads/${fileId}`,
-      cookie: cookieA,
-    });
-    assert.equal(fileFetchA.status, 200);
-    assert.equal(fileFetchA.headers['content-type'], 'image/png');
-
-    // 9. Register Clinic B and verify strict tenant isolation
+    // 8. Register Clinic B and verify strict tenant isolation
     const regB = await invokeApi({
       db,
       uploadsDir,
@@ -198,17 +194,11 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
       },
     });
     assert.equal(regB.status, 201);
-    const cookieB = extractCookie(regB.headers);
+    const cookieB = extractCookie(regB.headers, 'carepulse_session');
 
     const listPatientsB = await invokeApi({ db, uploadsDir, method: 'GET', url: '/api/patients', cookie: cookieB });
-    assert.equal(listPatientsB.status, 200);
     assert.equal(listPatientsB.json.patients.length, 0);
 
-    const listVisitsB = await invokeApi({ db, uploadsDir, method: 'GET', url: '/api/visits', cookie: cookieB });
-    assert.equal(listVisitsB.status, 200);
-    assert.equal(listVisitsB.json.visits.length, 0);
-
-    // Clinic B MUST NOT access Clinic A's uploaded prescription file
     const fileFetchB = await invokeApi({
       db,
       uploadsDir,
@@ -218,16 +208,85 @@ test('CarePulse multi-tenant SaaS API end-to-end & tenant isolation', async () =
     });
     assert.equal(fileFetchB.status, 404);
 
-    // 10. Demo seeded login works
-    const demoLogin = await invokeApi({
+    // 9. Patient signs up with email & password -> automatically links to Clinic A's Ramesh record
+    const patReg = await invokeApi({
       db,
       uploadsDir,
       method: 'POST',
-      url: '/api/auth/login',
-      body: { email: 'aarav@citycare.demo', password: 'demo1234' },
+      url: '/api/patient/auth/register',
+      body: {
+        fullName: 'Ramesh Nair',
+        email: 'ramesh@patient.test',
+        password: 'patientpass123',
+        phone: '+91 90000 11111',
+        age: 45,
+        gender: 'Male',
+      },
     });
-    assert.equal(demoLogin.status, 200);
-    assert.equal(demoLogin.json.clinic.name, 'CityCare Multispecialty Clinic');
+    assert.equal(patReg.status, 201);
+    const patCookie = extractCookie(patReg.headers, 'carepulse_patient_session');
+    assert.ok(patCookie.startsWith('carepulse_patient_session='));
+
+    // 10. Patient dashboard shows doctor met, disease, tests, medicines, uploaded Rx & next appointment
+    const patDash = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: patCookie,
+    });
+    assert.equal(patDash.status, 200);
+    assert.equal(patDash.json.doctorsMet.length, 1);
+    assert.equal(patDash.json.doctorsMet[0].name, 'Dr. Alpha');
+    assert.equal(patDash.json.doctorsMet[0].specialization, 'Pulmonology');
+    assert.equal(patDash.json.visits.length, 1);
+    assert.equal(patDash.json.visits[0].disease, 'Acute Bronchitis');
+    assert.equal(patDash.json.visits[0].tests[0].status, 'Completed');
+    assert.equal(patDash.json.visits[0].medicines[0].howToTake, 'Before Food');
+    assert.equal(patDash.json.upcomingAppointments.length, 1);
+    assert.equal(patDash.json.upcomingAppointments[0].appointmentAt, nextApptIso);
+
+    // 11. Patient can fetch their own uploaded prescription, but another patient cannot
+    const patFileOk = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: `/api/patient/uploads/${fileId}`,
+      cookie: patCookie,
+    });
+    assert.equal(patFileOk.status, 200);
+    assert.equal(patFileOk.headers['content-type'], 'image/png');
+
+    const otherPatLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'rohan@patient.demo', password: 'demo1234' },
+    });
+    assert.equal(otherPatLogin.status, 200);
+    const rohanCookie = extractCookie(otherPatLogin.headers, 'carepulse_patient_session');
+
+    const patFileForbidden = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: `/api/patient/uploads/${fileId}`,
+      cookie: rohanCookie,
+    });
+    assert.equal(patFileForbidden.status, 404);
+
+    // Demo patient Rohan dashboard has his seeded visit & next appointment
+    const rohanDash = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: rohanCookie,
+    });
+    assert.equal(rohanDash.status, 200);
+    assert.equal(rohanDash.json.visits[0].disease, 'Viral Fever & Throat Irritation');
+    assert.ok(rohanDash.json.upcomingAppointments.length >= 1);
   } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

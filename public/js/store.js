@@ -1,10 +1,13 @@
 let state = {
   loading: true,
+  mode: null, // 'doctor' | 'patient' | null
   user: null,
   clinic: null,
   patients: [],
   visits: [],
   teamMembers: [],
+  patientAccount: null,
+  patientDashboard: null,
 };
 
 const listeners = new Set();
@@ -63,6 +66,14 @@ export function getTeamMembers() {
   return state.teamMembers;
 }
 
+export function getPatientAccount() {
+  return state.patientAccount;
+}
+
+export function getPatientDashboard() {
+  return state.patientDashboard;
+}
+
 export function getPatientById(patientId) {
   return state.patients.find((p) => p.id === patientId) || null;
 }
@@ -71,7 +82,7 @@ export function getPatientVisits(patientId) {
   return state.visits.filter((v) => v.patientId === patientId);
 }
 
-async function loadWorkspaceData() {
+async function loadDoctorWorkspaceData() {
   const [patientsRes, visitsRes, teamRes] = await Promise.all([
     apiRequest('/api/patients'),
     apiRequest('/api/visits'),
@@ -81,9 +92,29 @@ async function loadWorkspaceData() {
   state = {
     ...state,
     loading: false,
+    mode: 'doctor',
     patients: patientsRes.patients || [],
     visits: visitsRes.visits || [],
     teamMembers: teamRes.members || [],
+    patientAccount: null,
+    patientDashboard: null,
+  };
+  notify();
+}
+
+async function loadPatientDashboardData() {
+  const dash = await apiRequest('/api/patient/dashboard');
+  state = {
+    ...state,
+    loading: false,
+    mode: 'patient',
+    user: null,
+    clinic: null,
+    patients: [],
+    visits: [],
+    teamMembers: [],
+    patientAccount: dash.patientAccount,
+    patientDashboard: dash,
   };
   notify();
 }
@@ -91,18 +122,32 @@ async function loadWorkspaceData() {
 export async function bootstrapSession() {
   state = { ...state, loading: true };
   notify();
+
   try {
     const me = await apiRequest('/api/auth/me');
     state = { ...state, user: me.user, clinic: me.clinic };
-    await loadWorkspaceData();
+    await loadDoctorWorkspaceData();
+    return;
+  } catch {
+    // Try patient session next
+  }
+
+  try {
+    const patMe = await apiRequest('/api/patient/me');
+    state = { ...state, patientAccount: patMe.patientAccount };
+    await loadPatientDashboardData();
+    return;
   } catch {
     state = {
       loading: false,
+      mode: null,
       user: null,
       clinic: null,
       patients: [],
       visits: [],
       teamMembers: [],
+      patientAccount: null,
+      patientDashboard: null,
     };
     notify();
   }
@@ -114,7 +159,7 @@ export async function login(email, password) {
     body: JSON.stringify({ email, password }),
   });
   state = { ...state, user: data.user, clinic: data.clinic };
-  await loadWorkspaceData();
+  await loadDoctorWorkspaceData();
   return data;
 }
 
@@ -124,7 +169,7 @@ export async function registerClinic(payload) {
     body: JSON.stringify(payload),
   });
   state = { ...state, user: data.user, clinic: data.clinic };
-  await loadWorkspaceData();
+  await loadDoctorWorkspaceData();
   return data;
 }
 
@@ -134,13 +179,61 @@ export async function logout() {
   } finally {
     state = {
       loading: false,
+      mode: null,
       user: null,
       clinic: null,
       patients: [],
       visits: [],
       teamMembers: [],
+      patientAccount: null,
+      patientDashboard: null,
     };
     notify();
+  }
+}
+
+export async function patientLogin(email, password) {
+  const data = await apiRequest('/api/patient/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+  state = { ...state, patientAccount: data.patientAccount };
+  await loadPatientDashboardData();
+  return data;
+}
+
+export async function patientRegister(payload) {
+  const data = await apiRequest('/api/patient/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  state = { ...state, patientAccount: data.patientAccount };
+  await loadPatientDashboardData();
+  return data;
+}
+
+export async function patientLogout() {
+  try {
+    await apiRequest('/api/patient/auth/logout', { method: 'POST' });
+  } finally {
+    state = {
+      loading: false,
+      mode: null,
+      user: null,
+      clinic: null,
+      patients: [],
+      visits: [],
+      teamMembers: [],
+      patientAccount: null,
+      patientDashboard: null,
+    };
+    notify();
+  }
+}
+
+export async function refreshPatientDashboard() {
+  if (state.mode === 'patient') {
+    await loadPatientDashboardData();
   }
 }
 

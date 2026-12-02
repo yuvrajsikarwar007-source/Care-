@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CarePulse HMS — Clinic &amp; Hospital SaaS</title>
+  <title>CarePulse HMS — Clinic &amp; Patient Portal</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Auth Screen (Shown when signed out) -->
+  <!-- Auth Screen (Doctor/Clinic OR Patient Portal) -->
   <div id="authScreen" class="auth-screen hidden"></div>
 
-  <!-- Authenticated SaaS Workspace -->
+  <!-- Authenticated Doctor / Clinic SaaS Workspace -->
   <div id="app" class="app-shell hidden">
     <aside class="sidebar no-print" id="sidebar">
       <div class="brand">
@@ -25,12 +25,11 @@
         </div>
       </div>
 
-      <!-- Authenticated Clinic Workspace Box -->
       <div class="tenant-box">
         <div class="tenant-label">Signed-In Workspace</div>
         <div id="clinicWorkspaceName" class="workspace-name">—</div>
         <div id="clinicMeta" class="tenant-meta"></div>
-        <button id="logoutBtn" class="btn btn-secondary btn-sm logout-btn">Sign Out / Switch Clinic</button>
+        <button id="logoutBtn" class="btn btn-secondary btn-sm logout-btn">Sign Out / Switch Portal</button>
       </div>
 
       <nav class="nav" aria-label="Primary Navigation">
@@ -80,6 +79,70 @@
       </header>
 
       <main id="mainContent" class="main-content" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <!-- Authenticated Patient Portal Workspace -->
+  <div id="patientApp" class="app-shell hidden">
+    <aside class="sidebar sidebar-patient no-print" id="patientSidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">CarePulse</div>
+          <div class="brand-tag">Patient Health Portal</div>
+        </div>
+      </div>
+
+      <div class="tenant-box">
+        <div class="tenant-label">Signed-In Patient</div>
+        <div id="patientPortalName" class="workspace-name">—</div>
+        <div id="patientPortalMeta" class="tenant-meta"></div>
+        <button id="patientLogoutBtn" class="btn btn-secondary btn-sm logout-btn">Sign Out</button>
+      </div>
+
+      <nav class="nav" aria-label="Patient Navigation">
+        <button class="nav-item active" data-pview="overview">
+          <span class="nav-icon" data-icon="grid"></span>
+          <span>My Health Overview</span>
+        </button>
+        <button class="nav-item" data-pview="doctors">
+          <span class="nav-icon" data-icon="stethoscope"></span>
+          <span>Doctors I Met</span>
+        </button>
+        <button class="nav-item" data-pview="schedule">
+          <span class="nav-icon" data-icon="clock"></span>
+          <span>Medicine Time &amp; Date</span>
+        </button>
+        <button class="nav-item" data-pview="records">
+          <span class="nav-icon" data-icon="fileText"></span>
+          <span>Diseases, Tests &amp; Rx</span>
+        </button>
+        <button class="nav-item" data-pview="appointments">
+          <span class="nav-icon" data-icon="calendar"></span>
+          <span>Next Appointments</span>
+        </button>
+      </nav>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar no-print">
+        <div class="topbar-left">
+          <button id="patientMobileMenuBtn" class="icon-btn mobile-only" aria-label="Toggle patient menu">☰</button>
+          <div>
+            <h1 id="patientPageTitle" class="page-title">My Health Overview</h1>
+            <p id="patientPageSubtitle" class="page-subtitle">Your doctors, diagnosis, lab tests, medicine schedule &amp; next appointment</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="refreshPatientBtn" class="btn btn-secondary btn-sm">Refresh Records</button>
+        </div>
+      </header>
+
+      <main id="patientMainContent" class="main-content" tabindex="-1"></main>
     </div>
   </div>
 

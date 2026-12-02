@@ -22,6 +22,19 @@ function uid(prefix) {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
+function normalizePhone(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length > 10) return digits.slice(-10);
+  return digits;
+}
+
+function ensureColumn(db, tableName, columnName, columnDef) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef};`);
+  }
+}
+
 function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
   ensureDirs();
   const db = new DatabaseSync(dbPath);
@@ -49,6 +62,7 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'doctor',
+      specialization TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
     );
 
@@ -60,6 +74,25 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS patient_accounts (
+      id TEXT PRIMARY KEY,
+      full_name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      age INTEGER NOT NULL DEFAULT 0,
+      gender TEXT NOT NULL DEFAULT 'Other',
+      blood_group TEXT NOT NULL DEFAULT 'Unknown',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS patient_sessions (
+      token_hash TEXT PRIMARY KEY,
+      patient_account_id TEXT NOT NULL REFERENCES patient_accounts(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS patients (
       id TEXT PRIMARY KEY,
       clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
@@ -67,8 +100,10 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       age INTEGER NOT NULL DEFAULT 0,
       gender TEXT NOT NULL DEFAULT 'Other',
       phone TEXT NOT NULL,
+      email TEXT NOT NULL DEFAULT '',
       blood_group TEXT NOT NULL DEFAULT 'Unknown',
       allergies TEXT NOT NULL DEFAULT 'None known',
+      patient_account_id TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -92,6 +127,8 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       symptoms TEXT NOT NULL DEFAULT '',
       vitals_json TEXT NOT NULL DEFAULT '{}',
       notes TEXT NOT NULL DEFAULT '',
+      next_appointment_at TEXT NOT NULL DEFAULT '',
+      next_appointment_notes TEXT NOT NULL DEFAULT '',
       uploaded_rx_id TEXT REFERENCES uploaded_files(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL
     );
@@ -118,7 +155,15 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
     );
   `);
 
+  // Safe migrations for existing carepulse.db files
+  ensureColumn(db, 'users', 'specialization', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'patients', 'email', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'patients', 'patient_account_id', 'TEXT');
+  ensureColumn(db, 'visits', 'next_appointment_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'visits', 'next_appointment_notes', "TEXT NOT NULL DEFAULT ''");
+
   seedIfEmpty(db);
+  seedPatientDemoData(db);
   return db;
 }
 
@@ -127,10 +172,10 @@ function seedIfEmpty(db) {
   if (countRow && countRow.cnt > 0) return;
 
   const now = new Date();
-  const isoDaysAgo = (days, hour = 10) => {
+  const isoDaysOffset = (days, hour = 10, minute = 30) => {
     const d = new Date(now);
-    d.setDate(d.getDate() - days);
-    d.setHours(hour, 30, 0, 0);
+    d.setDate(d.getDate() + days);
+    d.setHours(hour, minute, 0, 0);
     return d.toISOString();
   };
 
@@ -139,16 +184,19 @@ function seedIfEmpty(db) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertUser = db.prepare(`
-    INSERT INTO users (id, clinic_id, name, email, password_hash, role, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO users (id, clinic_id, name, email, password_hash, role, specialization, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertPatient = db.prepare(`
-    INSERT INTO patients (id, clinic_id, full_name, age, gender, phone, blood_group, allergies, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO patients (id, clinic_id, full_name, age, gender, phone, email, blood_group, allergies, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertVisit = db.prepare(`
-    INSERT INTO visits (id, clinic_id, patient_id, doctor_user_id, visit_date, disease, symptoms, vitals_json, notes, uploaded_rx_id, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO visits (
+      id, clinic_id, patient_id, doctor_user_id, visit_date, disease, symptoms,
+      vitals_json, notes, next_appointment_at, next_appointment_notes, uploaded_rx_id, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertTest = db.prepare(`
     INSERT INTO visit_tests (id, clinic_id, visit_id, test_name, instructions, status)
@@ -161,7 +209,6 @@ function seedIfEmpty(db) {
 
   db.exec('BEGIN');
   try {
-    // Demo Clinic 1
     insertClinic.run(
       'clinic_citycare',
       'CityCare Multispecialty Clinic',
@@ -172,7 +219,7 @@ function seedIfEmpty(db) {
       '+91 98201 44510',
       '24 MG Road, Indiranagar, Bengaluru',
       'Pro',
-      isoDaysAgo(30)
+      isoDaysOffset(-30)
     );
     insertUser.run(
       'usr_aarav',
@@ -181,10 +228,10 @@ function seedIfEmpty(db) {
       'aarav@citycare.demo',
       hashPassword('demo1234'),
       'admin',
-      isoDaysAgo(30)
+      'Internal Medicine & Diabetology',
+      isoDaysOffset(-30)
     );
 
-    // Demo Clinic 2
     insertClinic.run(
       'clinic_sunrise',
       'Sunrise General Hospital',
@@ -195,7 +242,7 @@ function seedIfEmpty(db) {
       '+91 98450 11239',
       '108 Lakeview Avenue, Kochi',
       'Enterprise',
-      isoDaysAgo(25)
+      isoDaysOffset(-25)
     );
     insertUser.run(
       'usr_priya',
@@ -204,10 +251,10 @@ function seedIfEmpty(db) {
       'priya@sunrise.demo',
       hashPassword('demo1234'),
       'admin',
-      isoDaysAgo(25)
+      'General Medicine & Outpatient Care',
+      isoDaysOffset(-25)
     );
 
-    // Patients for Clinic 1
     insertPatient.run(
       'pat_rohan',
       'clinic_citycare',
@@ -215,9 +262,10 @@ function seedIfEmpty(db) {
       34,
       'Male',
       '+91 98111 23456',
+      'rohan@patient.demo',
       'B+',
       'Penicillin',
-      isoDaysAgo(14)
+      isoDaysOffset(-14)
     );
     insertPatient.run(
       'pat_ananya',
@@ -226,12 +274,11 @@ function seedIfEmpty(db) {
       52,
       'Female',
       '+91 98222 67890',
+      'ananya@patient.demo',
       'O+',
       'None known',
-      isoDaysAgo(7)
+      isoDaysOffset(-7)
     );
-
-    // Patient for Clinic 2
     insertPatient.run(
       'pat_vikram',
       'clinic_sunrise',
@@ -239,24 +286,26 @@ function seedIfEmpty(db) {
       41,
       'Male',
       '+91 99001 55443',
+      '',
       'A+',
       'Sulfa drugs',
-      isoDaysAgo(3)
+      isoDaysOffset(-3)
     );
 
-    // Visits for Clinic 1
     insertVisit.run(
       'vis_1',
       'clinic_citycare',
       'pat_rohan',
       'usr_aarav',
-      isoDaysAgo(0, 10),
+      isoDaysOffset(0, 10, 30),
       'Viral Fever & Throat Irritation',
       'High fever (101.4°F) for 2 days, body ache, mild sore throat',
       JSON.stringify({ bp: '118/78', temp: '101.4°F', pulse: '94 bpm', spo2: '98%' }),
       'Advise adequate oral hydration and rest for 3 days. Review if fever persists beyond 72 hours.',
+      isoDaysOffset(5, 10, 30),
+      'Bring CBC & Dengue NS1 test reports for follow-up review',
       null,
-      isoDaysAgo(0, 10)
+      isoDaysOffset(0, 10, 30)
     );
     insertTest.run('tst_1', 'clinic_citycare', 'vis_1', 'Complete Blood Count (CBC)', 'Check platelet & WBC count', 'Ordered');
     insertTest.run('tst_2', 'clinic_citycare', 'vis_1', 'Dengue NS1 Antigen', 'If fever continues > 48h', 'Ordered');
@@ -268,13 +317,15 @@ function seedIfEmpty(db) {
       'clinic_citycare',
       'pat_ananya',
       'usr_aarav',
-      isoDaysAgo(2, 11),
+      isoDaysOffset(-2, 11, 30),
       'Type 2 Diabetes Mellitus (Follow-up)',
       'Routine quarterly follow-up, mild fatigue',
       JSON.stringify({ bp: '132/84', temp: '98.4°F', pulse: '76 bpm', spo2: '99%' }),
       'Continue low-glycemic diet and 30 mins brisk walking daily.',
+      isoDaysOffset(28, 11, 0),
+      'Quarterly diabetes & lipid profile review',
       null,
-      isoDaysAgo(2, 11)
+      isoDaysOffset(-2, 11, 30)
     );
     insertTest.run('tst_3', 'clinic_citycare', 'vis_2', 'HbA1c', 'Anytime sample', 'Completed');
     insertTest.run('tst_4', 'clinic_citycare', 'vis_2', 'Fasting Blood Glucose', '10–12 hours overnight fasting', 'Completed');
@@ -282,19 +333,20 @@ function seedIfEmpty(db) {
     insertMed.run('med_3', 'clinic_citycare', 'vis_2', 'Metformin 500mg', '1 Tablet', '1-0-1 (Morning & Night)', 'After Food', '30 days', 'Do not skip meals after taking tablet');
     insertMed.run('med_4', 'clinic_citycare', 'vis_2', 'Pantoprazole 40mg', '1 Tablet', '1-0-0 (Morning Only)', 'Before Breakfast (Empty Stomach)', '14 days', 'Take 30 mins before breakfast');
 
-    // Visit for Clinic 2
     insertVisit.run(
       'vis_3',
       'clinic_sunrise',
       'pat_vikram',
       'usr_priya',
-      isoDaysAgo(1, 9),
+      isoDaysOffset(-1, 9, 30),
       'Acute Gastritis',
       'Epigastric burning pain after spicy meals, nausea',
       JSON.stringify({ bp: '120/80', temp: '98.6°F', pulse: '80 bpm', spo2: '99%' }),
       'Avoid oily/spicy food, caffeine, and late-night dinners for 2 weeks.',
+      isoDaysOffset(14, 9, 45),
+      'Check symptom relief & LFT report',
       null,
-      isoDaysAgo(1, 9)
+      isoDaysOffset(-1, 9, 30)
     );
     insertTest.run('tst_6', 'clinic_sunrise', 'vis_3', 'Liver Function Test (LFT)', 'Morning sample preferred', 'Ordered');
     insertMed.run('med_5', 'clinic_sunrise', 'vis_3', 'Pantoprazole 40mg', '1 Tablet', '1-0-0 (Morning Only)', 'Before Breakfast (Empty Stomach)', '14 days', 'Take 30 mins before eating');
@@ -306,9 +358,104 @@ function seedIfEmpty(db) {
   }
 }
 
+function seedPatientDemoData(db) {
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM patient_accounts').get();
+  const futureDays = (days, hour = 10, minute = 30) => {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    d.setHours(hour, minute, 0, 0);
+    return d.toISOString();
+  };
+
+  if (!countRow || countRow.cnt === 0) {
+    const now = new Date().toISOString();
+    const insertPatAcc = db.prepare(`
+      INSERT INTO patient_accounts (id, full_name, email, password_hash, phone, age, gender, blood_group, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    insertPatAcc.run(
+      'pacc_rohan',
+      'Rohan Kulkarni',
+      'rohan@patient.demo',
+      hashPassword('demo1234'),
+      '+91 98111 23456',
+      34,
+      'Male',
+      'B+',
+      now
+    );
+    insertPatAcc.run(
+      'pacc_ananya',
+      'Ananya Verma',
+      'ananya@patient.demo',
+      hashPassword('demo1234'),
+      '+91 98222 67890',
+      52,
+      'Female',
+      'O+',
+      now
+    );
+
+    db.prepare(`UPDATE patients SET email = ?, patient_account_id = ? WHERE id = 'pat_rohan'`)
+      .run('rohan@patient.demo', 'pacc_rohan');
+    db.prepare(`UPDATE patients SET email = ?, patient_account_id = ? WHERE id = 'pat_ananya'`)
+      .run('ananya@patient.demo', 'pacc_ananya');
+  }
+
+  // Ensure existing seeded visits have upcoming appointments populated after migration
+  db.prepare(`
+    UPDATE visits
+    SET next_appointment_at = ?, next_appointment_notes = ?
+    WHERE id = 'vis_1' AND (next_appointment_at IS NULL OR next_appointment_at = '')
+  `).run(futureDays(5, 10, 30), 'Bring CBC & Dengue NS1 test reports for follow-up review');
+
+  db.prepare(`
+    UPDATE visits
+    SET next_appointment_at = ?, next_appointment_notes = ?
+    WHERE id = 'vis_2' AND (next_appointment_at IS NULL OR next_appointment_at = '')
+  `).run(futureDays(28, 11, 0), 'Quarterly diabetes & lipid profile review');
+
+  db.prepare(`
+    UPDATE visits
+    SET next_appointment_at = ?, next_appointment_notes = ?
+    WHERE id = 'vis_3' AND (next_appointment_at IS NULL OR next_appointment_at = '')
+  `).run(futureDays(14, 9, 45), 'Check symptom relief & LFT report');
+}
+
+function linkPatientRecordsToAccount(db, patientAccount) {
+  const normPhone = normalizePhone(patientAccount.phone);
+  const emailLower = String(patientAccount.email || '').trim().toLowerCase();
+  const rows = db.prepare('SELECT id, phone, email, patient_account_id FROM patients').all();
+
+  const updateStmt = db.prepare('UPDATE patients SET patient_account_id = ? WHERE id = ?');
+  for (const r of rows) {
+    if (r.patient_account_id && r.patient_account_id !== patientAccount.id) continue;
+    const phoneMatch = normPhone && normalizePhone(r.phone) === normPhone;
+    const emailMatch = emailLower && String(r.email || '').trim().toLowerCase() === emailLower;
+    if (phoneMatch || emailMatch) {
+      updateStmt.run(patientAccount.id, r.id);
+    }
+  }
+}
+
+function findMatchingPatientAccount(db, { phone, email }) {
+  const normPhone = normalizePhone(phone);
+  const emailLower = String(email || '').trim().toLowerCase();
+  const accounts = db.prepare('SELECT id, phone, email FROM patient_accounts').all();
+  for (const acc of accounts) {
+    if (emailLower && String(acc.email).toLowerCase() === emailLower) return acc.id;
+    if (normPhone && normalizePhone(acc.phone) === normPhone) return acc.id;
+  }
+  return null;
+}
+
 module.exports = {
   createDatabase,
   hashPassword,
   uid,
+  normalizePhone,
+  linkPatientRecordsToAccount,
+  findMatchingPatientAccount,
   UPLOADS_DIR,
 };

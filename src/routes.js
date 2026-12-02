@@ -1,13 +1,23 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { hashPassword, uid } = require('./db');
+const {
+  hashPassword,
+  uid,
+  linkPatientRecordsToAccount,
+  findMatchingPatientAccount,
+} = require('./db');
 const {
   verifyPassword,
   createSession,
   deleteSession,
   getSessionContext,
+  createPatientSession,
+  deletePatientSession,
+  getPatientSessionContext,
   sessionCookieHeader,
   clearSessionCookieHeader,
+  patientCookieHeader,
+  clearPatientCookieHeader,
 } = require('./auth');
 
 const ALLOWED_UPLOAD_TYPES = new Set([
@@ -63,13 +73,15 @@ function mapPatient(row) {
     age: row.age,
     gender: row.gender,
     phone: row.phone,
+    email: row.email || '',
     bloodGroup: row.blood_group,
     allergies: row.allergies,
+    patientAccountId: row.patient_account_id || null,
     createdAt: row.created_at,
   };
 }
 
-function hydrateVisits(db, clinicId, visitRows) {
+function hydrateVisits(db, clinicId, visitRows, uploadBasePath = '/api/uploads') {
   if (visitRows.length === 0) return [];
   const getTests = db.prepare(
     'SELECT id, test_name, instructions, status FROM visit_tests WHERE visit_id = ? AND clinic_id = ?'
@@ -80,8 +92,13 @@ function hydrateVisits(db, clinicId, visitRows) {
   const getFile = db.prepare(
     'SELECT id, original_name, mime_type, size_bytes FROM uploaded_files WHERE id = ? AND clinic_id = ?'
   );
+  const getDoctor = db.prepare('SELECT id, name, specialization, role FROM users WHERE id = ?');
+  const getClinic = db.prepare(
+    'SELECT id, name, type, doctor_name, specialization, reg_no, phone, address FROM clinics WHERE id = ?'
+  );
 
   return visitRows.map((row) => {
+    const rowClinicId = row.clinic_id || clinicId;
     let vitals = {};
     try {
       vitals = JSON.parse(row.vitals_json || '{}');
@@ -89,20 +106,23 @@ function hydrateVisits(db, clinicId, visitRows) {
       vitals = {};
     }
 
-    const fileRow = row.uploaded_rx_id ? getFile.get(row.uploaded_rx_id, clinicId) : null;
+    const fileRow = row.uploaded_rx_id ? getFile.get(row.uploaded_rx_id, rowClinicId) : null;
     const uploadedRx = fileRow
       ? {
           id: fileRow.id,
           name: fileRow.original_name,
           type: fileRow.mime_type,
           size: fileRow.size_bytes,
-          url: `/api/uploads/${fileRow.id}`,
+          url: `${uploadBasePath}/${fileRow.id}`,
         }
       : null;
 
+    const clinicRow = getClinic.get(rowClinicId);
+    const doctorRow = row.doctor_user_id ? getDoctor.get(row.doctor_user_id) : null;
+
     return {
       id: row.id,
-      clinicId: row.clinic_id,
+      clinicId: rowClinicId,
       patientId: row.patient_id,
       doctorUserId: row.doctor_user_id,
       visitDate: row.visit_date,
@@ -110,14 +130,26 @@ function hydrateVisits(db, clinicId, visitRows) {
       symptoms: row.symptoms,
       vitals,
       notes: row.notes,
+      nextAppointmentAt: row.next_appointment_at || '',
+      nextAppointmentNotes: row.next_appointment_notes || '',
+      doctor: {
+        id: doctorRow?.id || null,
+        name: doctorRow?.name || clinicRow?.doctor_name || 'Attending Doctor',
+        specialization: doctorRow?.specialization || clinicRow?.specialization || 'General Practice',
+        regNo: clinicRow?.reg_no || '',
+        clinicName: clinicRow?.name || '',
+        clinicType: clinicRow?.type || 'Clinic',
+        clinicPhone: clinicRow?.phone || '',
+        clinicAddress: clinicRow?.address || '',
+      },
       uploadedRx,
-      tests: getTests.all(row.id, clinicId).map((t) => ({
+      tests: getTests.all(row.id, rowClinicId).map((t) => ({
         id: t.id,
         name: t.test_name,
         instructions: t.instructions,
         status: t.status,
       })),
-      medicines: getMeds.all(row.id, clinicId).map((m) => ({
+      medicines: getMeds.all(row.id, rowClinicId).map((m) => ({
         id: m.id,
         name: m.medicine_name,
         dosage: m.dosage,
@@ -130,6 +162,21 @@ function hydrateVisits(db, clinicId, visitRows) {
   });
 }
 
+function serveFileFromDisk(res, fileRow, uploadsDir) {
+  const absPath = path.resolve(uploadsDir, fileRow.storage_path);
+  if (!absPath.startsWith(path.resolve(uploadsDir)) || !fs.existsSync(absPath)) {
+    return sendJson(res, 404, { error: 'Stored file missing on disk.' });
+  }
+  const data = fs.readFileSync(absPath);
+  res.writeHead(200, {
+    'Content-Type': fileRow.mime_type,
+    'Content-Length': data.length,
+    'Content-Disposition': `inline; filename="${fileRow.original_name.replace(/"/g, '')}"`,
+    'Cache-Control': 'private, no-store',
+  });
+  res.end(data);
+}
+
 async function handleApiRequest(req, res, { db, uploadsDir }) {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = url.pathname;
@@ -140,7 +187,189 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 200, { ok: true, service: 'carepulse-api' });
     }
 
-    // ---- Auth Endpoints ----
+    // ================= PATIENT PORTAL AUTH & API =================
+    if (pathname === '/api/patient/auth/register' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const fullName = String(body.fullName || '').trim();
+      const email = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      const phone = String(body.phone || '').trim();
+      const age = Math.max(0, Math.min(130, Number(body.age) || 0));
+      const gender = ['Male', 'Female', 'Other'].includes(body.gender) ? body.gender : 'Other';
+      const bloodGroup = String(body.bloodGroup || 'Unknown').trim();
+
+      if (!fullName || !email || !phone || password.length < 6) {
+        return sendJson(res, 400, {
+          error: 'Full name, email, phone number, and a password (min 6 chars) are required.',
+        });
+      }
+
+      const existing = db.prepare('SELECT id FROM patient_accounts WHERE email = ?').get(email);
+      if (existing) {
+        return sendJson(res, 409, { error: 'A patient account with this email already exists.' });
+      }
+
+      const accountId = uid('pacc');
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO patient_accounts (id, full_name, email, password_hash, phone, age, gender, blood_group, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(accountId, fullName, email, hashPassword(password), phone, age, gender, bloodGroup, now);
+
+      const patientAccount = {
+        id: accountId,
+        fullName,
+        email,
+        phone,
+        age,
+        gender,
+        bloodGroup,
+        createdAt: now,
+      };
+      linkPatientRecordsToAccount(db, patientAccount);
+
+      const session = createPatientSession(db, accountId);
+      return sendJson(
+        res,
+        201,
+        { patientAccount },
+        { 'Set-Cookie': [patientCookieHeader(session.token), clearSessionCookieHeader()] }
+      );
+    }
+
+    if (pathname === '/api/patient/auth/login' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+
+      const acc = db.prepare('SELECT * FROM patient_accounts WHERE email = ?').get(email);
+      if (!acc || !verifyPassword(password, acc.password_hash)) {
+        return sendJson(res, 401, { error: 'Invalid patient email or password.' });
+      }
+
+      const patientAccount = {
+        id: acc.id,
+        fullName: acc.full_name,
+        email: acc.email,
+        phone: acc.phone,
+        age: acc.age,
+        gender: acc.gender,
+        bloodGroup: acc.blood_group,
+        createdAt: acc.created_at,
+      };
+      linkPatientRecordsToAccount(db, patientAccount);
+
+      const session = createPatientSession(db, acc.id);
+      return sendJson(
+        res,
+        200,
+        { patientAccount },
+        { 'Set-Cookie': [patientCookieHeader(session.token), clearSessionCookieHeader()] }
+      );
+    }
+
+    if (pathname === '/api/patient/auth/logout' && method === 'POST') {
+      deletePatientSession(db, req);
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearPatientCookieHeader() });
+    }
+
+    if (pathname.startsWith('/api/patient/')) {
+      const pCtx = getPatientSessionContext(db, req);
+      if (!pCtx) {
+        return sendJson(res, 401, { error: 'Patient sign in required.' });
+      }
+      const acc = pCtx.patientAccount;
+
+      if (pathname === '/api/patient/me' && method === 'GET') {
+        return sendJson(res, 200, { patientAccount: acc });
+      }
+
+      if (pathname === '/api/patient/dashboard' && method === 'GET') {
+        linkPatientRecordsToAccount(db, acc);
+        const linkedPatients = db
+          .prepare('SELECT * FROM patients WHERE patient_account_id = ?')
+          .all(acc.id);
+
+        if (linkedPatients.length === 0) {
+          return sendJson(res, 200, {
+            patientAccount: acc,
+            linkedClinics: [],
+            visits: [],
+            doctorsMet: [],
+            upcomingAppointments: [],
+          });
+        }
+
+        const placeholders = linkedPatients.map(() => '?').join(',');
+        const patientIds = linkedPatients.map((p) => p.id);
+        const visitRows = db
+          .prepare(`SELECT * FROM visits WHERE patient_id IN (${placeholders}) ORDER BY visit_date DESC`)
+          .all(...patientIds);
+
+        const visits = hydrateVisits(db, null, visitRows, '/api/patient/uploads');
+
+        // Deduplicate doctors met across visits
+        const doctorMap = new Map();
+        for (const v of visits) {
+          const docKey = `${v.doctor.name}::${v.clinicId}`;
+          const existing = doctorMap.get(docKey);
+          if (!existing) {
+            doctorMap.set(docKey, {
+              ...v.doctor,
+              clinicId: v.clinicId,
+              visitCount: 1,
+              lastVisitDate: v.visitDate,
+              lastDisease: v.disease,
+            });
+          } else {
+            existing.visitCount += 1;
+          }
+        }
+
+        const upcomingAppointments = visits
+          .filter((v) => v.nextAppointmentAt)
+          .map((v) => ({
+            visitId: v.id,
+            appointmentAt: v.nextAppointmentAt,
+            notes: v.nextAppointmentNotes,
+            disease: v.disease,
+            doctor: v.doctor,
+          }))
+          .sort((a, b) => new Date(a.appointmentAt) - new Date(b.appointmentAt));
+
+        return sendJson(res, 200, {
+          patientAccount: acc,
+          linkedRecords: linkedPatients.map(mapPatient),
+          visits,
+          doctorsMet: Array.from(doctorMap.values()),
+          upcomingAppointments,
+        });
+      }
+
+      const patUploadMatch = pathname.match(/^\/api\/patient\/uploads\/([^/]+)$/);
+      if (patUploadMatch && method === 'GET') {
+        const fileId = decodeURIComponent(patUploadMatch[1]);
+        const row = db
+          .prepare(`
+            SELECT uf.*
+            FROM uploaded_files uf
+            JOIN visits v ON v.uploaded_rx_id = uf.id
+            JOIN patients p ON p.id = v.patient_id
+            WHERE uf.id = ? AND p.patient_account_id = ?
+            LIMIT 1
+          `)
+          .get(fileId, acc.id);
+
+        if (!row) {
+          return sendJson(res, 404, { error: 'Prescription file not found.' });
+        }
+        return serveFileFromDisk(res, row, uploadsDir);
+      }
+
+      return sendJson(res, 404, { error: 'Patient API endpoint not found.' });
+    }
+
+    // ================= CLINIC / DOCTOR AUTH & API =================
     if (pathname === '/api/auth/register' && method === 'POST') {
       const body = await readJsonBody(req);
       const clinicName = String(body.clinicName || '').trim();
@@ -163,6 +392,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const userId = uid('usr');
       const now = new Date().toISOString();
       const plan = ['Starter', 'Pro', 'Enterprise'].includes(body.plan) ? body.plan : 'Starter';
+      const specialization = String(body.specialization || 'General Practice').trim();
 
       db.exec('BEGIN');
       try {
@@ -174,7 +404,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           clinicName,
           body.type === 'Hospital' ? 'Hospital' : 'Clinic',
           doctorName,
-          String(body.specialization || 'General Practice').trim(),
+          specialization,
           String(body.regNo || 'REG-NEW').trim(),
           String(body.phone || '').trim(),
           String(body.address || '').trim(),
@@ -183,9 +413,9 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
         );
 
         db.prepare(`
-          INSERT INTO users (id, clinic_id, name, email, password_hash, role, created_at)
-          VALUES (?, ?, ?, ?, ?, 'admin', ?)
-        `).run(userId, clinicId, doctorName, email, hashPassword(password), now);
+          INSERT INTO users (id, clinic_id, name, email, password_hash, role, specialization, created_at)
+          VALUES (?, ?, ?, ?, ?, 'admin', ?, ?)
+        `).run(userId, clinicId, doctorName, email, hashPassword(password), specialization, now);
 
         db.exec('COMMIT');
       } catch (err) {
@@ -212,7 +442,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
             plan: clinicRow.plan,
           },
         },
-        { 'Set-Cookie': sessionCookieHeader(session.token) }
+        { 'Set-Cookie': [sessionCookieHeader(session.token), clearPatientCookieHeader()] }
       );
     }
 
@@ -258,7 +488,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
             plan: clinicRow.plan,
           },
         },
-        { 'Set-Cookie': sessionCookieHeader(session.token) }
+        { 'Set-Cookie': [sessionCookieHeader(session.token), clearPatientCookieHeader()] }
       );
     }
 
@@ -267,7 +497,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearSessionCookieHeader() });
     }
 
-    // ---- Protected Routes (Require Authenticated Session) ----
+    // ---- Protected Doctor/Clinic Routes ----
     const ctx = getSessionContext(db, req);
     if (!ctx) {
       return sendJson(res, 401, { error: 'Authentication required. Please sign in.' });
@@ -279,7 +509,6 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 200, { user: ctx.user, clinic: ctx.clinic });
     }
 
-    // Clinic Profile & Plan Update
     if (pathname === '/api/clinic' && method === 'PATCH') {
       const body = await readJsonBody(req);
       const next = {
@@ -316,16 +545,16 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 200, { clinic: { id: clinicId, ...next } });
     }
 
-    // Clinic Team Members
     if (pathname === '/api/clinic/team' && method === 'GET') {
       const members = db
-        .prepare('SELECT id, name, email, role, created_at FROM users WHERE clinic_id = ? ORDER BY created_at ASC')
+        .prepare('SELECT id, name, email, role, specialization, created_at FROM users WHERE clinic_id = ? ORDER BY created_at ASC')
         .all(clinicId)
         .map((u) => ({
           id: u.id,
           name: u.name,
           email: u.email,
           role: u.role,
+          specialization: u.specialization || '',
           createdAt: u.created_at,
         }));
       return sendJson(res, 200, { members });
@@ -340,6 +569,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const email = String(body.email || '').trim().toLowerCase();
       const password = String(body.password || '');
       const role = ['doctor', 'staff', 'admin'].includes(body.role) ? body.role : 'doctor';
+      const specialization = String(body.specialization || '').trim();
 
       if (!name || !email || password.length < 6) {
         return sendJson(res, 400, { error: 'Name, email, and password (min 6 chars) are required.' });
@@ -352,14 +582,13 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const id = uid('usr');
       const createdAt = new Date().toISOString();
       db.prepare(`
-        INSERT INTO users (id, clinic_id, name, email, password_hash, role, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(id, clinicId, name, email, hashPassword(password), role, createdAt);
+        INSERT INTO users (id, clinic_id, name, email, password_hash, role, specialization, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, clinicId, name, email, hashPassword(password), role, specialization, createdAt);
 
-      return sendJson(res, 201, { member: { id, name, email, role, createdAt } });
+      return sendJson(res, 201, { member: { id, name, email, role, specialization, createdAt } });
     }
 
-    // Patients
     if (pathname === '/api/patients' && method === 'GET') {
       const rows = db
         .prepare('SELECT * FROM patients WHERE clinic_id = ? ORDER BY created_at DESC')
@@ -371,6 +600,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const body = await readJsonBody(req);
       const fullName = String(body.fullName || '').trim();
       const phone = String(body.phone || '').trim();
+      const email = String(body.email || '').trim().toLowerCase();
       if (!fullName || !phone) {
         return sendJson(res, 400, { error: 'Patient full name and phone number are required.' });
       }
@@ -381,17 +611,17 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const gender = ['Male', 'Female', 'Other'].includes(body.gender) ? body.gender : 'Other';
       const bloodGroup = String(body.bloodGroup || 'Unknown').trim();
       const allergies = String(body.allergies || 'None known').trim() || 'None known';
+      const matchedAccountId = findMatchingPatientAccount(db, { phone, email });
 
       db.prepare(`
-        INSERT INTO patients (id, clinic_id, full_name, age, gender, phone, blood_group, allergies, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, clinicId, fullName, age, gender, phone, bloodGroup, allergies, createdAt);
+        INSERT INTO patients (id, clinic_id, full_name, age, gender, phone, email, blood_group, allergies, patient_account_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, clinicId, fullName, age, gender, phone, email, bloodGroup, allergies, matchedAccountId, createdAt);
 
       const row = db.prepare('SELECT * FROM patients WHERE id = ? AND clinic_id = ?').get(id, clinicId);
       return sendJson(res, 201, { patient: mapPatient(row) });
     }
 
-    // Visits / Consultations
     if (pathname === '/api/visits' && method === 'GET') {
       const visitRows = db
         .prepare('SELECT * FROM visits WHERE clinic_id = ? ORDER BY visit_date DESC')
@@ -431,12 +661,17 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const vitals = body.vitals && typeof body.vitals === 'object' ? body.vitals : {};
       const tests = Array.isArray(body.tests) ? body.tests : [];
       const medicines = Array.isArray(body.medicines) ? body.medicines : [];
+      const nextAppointmentAt = String(body.nextAppointmentAt || '').trim();
+      const nextAppointmentNotes = String(body.nextAppointmentNotes || '').trim();
 
       db.exec('BEGIN');
       try {
         db.prepare(`
-          INSERT INTO visits (id, clinic_id, patient_id, doctor_user_id, visit_date, disease, symptoms, vitals_json, notes, uploaded_rx_id, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO visits (
+            id, clinic_id, patient_id, doctor_user_id, visit_date, disease, symptoms,
+            vitals_json, notes, next_appointment_at, next_appointment_notes, uploaded_rx_id, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           visitId,
           clinicId,
@@ -452,6 +687,8 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
             spo2: String(vitals.spo2 || '').trim(),
           }),
           String(body.notes || '').trim(),
+          nextAppointmentAt,
+          nextAppointmentNotes,
           uploadedRxId,
           now
         );
@@ -498,7 +735,6 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 201, { visit });
     }
 
-    // Toggle Lab Test Status
     const testMatch = pathname.match(/^\/api\/visits\/([^/]+)\/tests\/([^/]+)$/);
     if (testMatch && method === 'PATCH') {
       const visitId = decodeURIComponent(testMatch[1]);
@@ -514,7 +750,6 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 200, { id: testId, status: nextStatus });
     }
 
-    // Upload Prescription File (Authenticated, Tenant-Scoped)
     if (pathname === '/api/uploads' && method === 'POST') {
       const body = await readJsonBody(req);
       const originalName = path.basename(String(body.name || 'prescription').trim()) || 'prescription';
@@ -567,7 +802,6 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       });
     }
 
-    // Serve Uploaded Prescription (Authenticated & Tenant-Isolated)
     const uploadMatch = pathname.match(/^\/api\/uploads\/([^/]+)$/);
     if (uploadMatch && method === 'GET') {
       const fileId = decodeURIComponent(uploadMatch[1]);
@@ -579,20 +813,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
         return sendJson(res, 404, { error: 'Prescription file not found.' });
       }
 
-      const absPath = path.resolve(uploadsDir, fileRow.storage_path);
-      if (!absPath.startsWith(path.resolve(uploadsDir)) || !fs.existsSync(absPath)) {
-        return sendJson(res, 404, { error: 'Stored file missing on disk.' });
-      }
-
-      const data = fs.readFileSync(absPath);
-      res.writeHead(200, {
-        'Content-Type': fileRow.mime_type,
-        'Content-Length': data.length,
-        'Content-Disposition': `inline; filename="${fileRow.original_name.replace(/"/g, '')}"`,
-        'Cache-Control': 'private, no-store',
-      });
-      res.end(data);
-      return;
+      return serveFileFromDisk(res, fileRow, uploadsDir);
     }
 
     return sendJson(res, 404, { error: 'API endpoint not found.' });

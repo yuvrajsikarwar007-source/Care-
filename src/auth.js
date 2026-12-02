@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 
 const SESSION_COOKIE_NAME = 'carepulse_session';
+const PATIENT_COOKIE_NAME = 'carepulse_patient_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function verifyPassword(password, storedHash) {
@@ -108,13 +109,87 @@ function getSessionContext(db, req) {
   };
 }
 
+function createPatientSession(db, patientAccountId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashToken(token);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+
+  db.prepare(`
+    INSERT INTO patient_sessions (token_hash, patient_account_id, expires_at, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(tokenHash, patientAccountId, expiresAt, now.toISOString());
+
+  return { token, expiresAt };
+}
+
+function deletePatientSession(db, req) {
+  const cookies = parseCookies(req);
+  const token = cookies[PATIENT_COOKIE_NAME];
+  if (!token) return;
+  db.prepare('DELETE FROM patient_sessions WHERE token_hash = ?').run(hashToken(token));
+}
+
+function getPatientSessionContext(db, req) {
+  const cookies = parseCookies(req);
+  const token = cookies[PATIENT_COOKIE_NAME];
+  if (!token) return null;
+
+  const row = db.prepare(`
+    SELECT
+      s.token_hash,
+      s.expires_at,
+      p.id AS id,
+      p.full_name AS fullName,
+      p.email AS email,
+      p.phone AS phone,
+      p.age AS age,
+      p.gender AS gender,
+      p.blood_group AS bloodGroup,
+      p.created_at AS createdAt
+    FROM patient_sessions s
+    JOIN patient_accounts p ON p.id = s.patient_account_id
+    WHERE s.token_hash = ?
+  `).get(hashToken(token));
+
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM patient_sessions WHERE token_hash = ?').run(row.token_hash);
+    return null;
+  }
+
+  return {
+    patientAccount: {
+      id: row.id,
+      fullName: row.fullName,
+      email: row.email,
+      phone: row.phone,
+      age: row.age,
+      gender: row.gender,
+      bloodGroup: row.bloodGroup,
+      createdAt: row.createdAt,
+    },
+  };
+}
+
+function buildCookie(name, token, maxAgeSec) {
+  return `${name}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
+}
+
 function sessionCookieHeader(token) {
-  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
-  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
+  return buildCookie(SESSION_COOKIE_NAME, token, Math.floor(SESSION_TTL_MS / 1000));
 }
 
 function clearSessionCookieHeader() {
-  return `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+  return buildCookie(SESSION_COOKIE_NAME, '', 0);
+}
+
+function patientCookieHeader(token) {
+  return buildCookie(PATIENT_COOKIE_NAME, token, Math.floor(SESSION_TTL_MS / 1000));
+}
+
+function clearPatientCookieHeader() {
+  return buildCookie(PATIENT_COOKIE_NAME, '', 0);
 }
 
 module.exports = {
@@ -122,6 +197,11 @@ module.exports = {
   createSession,
   deleteSession,
   getSessionContext,
+  createPatientSession,
+  deletePatientSession,
+  getPatientSessionContext,
   sessionCookieHeader,
   clearSessionCookieHeader,
+  patientCookieHeader,
+  clearPatientCookieHeader,
 };

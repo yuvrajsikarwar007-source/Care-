@@ -14,12 +14,18 @@ import {
   getClinicPatients,
   getClinicVisits,
   getTeamMembers,
+  getPatientAccount,
+  getPatientDashboard,
   getPatientById,
   getPatientVisits,
   bootstrapSession,
   login,
   registerClinic,
   logout,
+  patientLogin,
+  patientRegister,
+  patientLogout,
+  refreshPatientDashboard,
   updateActiveClinic,
   addTeamMember,
   createPatient,
@@ -31,14 +37,18 @@ import {
   escapeHtml,
   formatDate,
   formatDateTime,
+  formatCountdown,
   formatBytes,
   showToast,
+  buildMedicineSchedule,
   buildPatientWhatsappSummary,
   hydrateIcons,
 } from './utils.js';
 
 let currentView = 'dashboard';
-let authTab = 'login';
+let patientView = 'overview';
+let authPortal = 'doctor'; // 'doctor' | 'patient'
+let authTab = 'login'; // 'login' | 'register'
 let globalQuery = '';
 let visitFilter = 'all';
 
@@ -53,6 +63,7 @@ function createEmptyDraft(patientId = '') {
       age: '',
       gender: 'Male',
       phone: '',
+      email: '',
       bloodGroup: 'O+',
       allergies: '',
     },
@@ -60,6 +71,8 @@ function createEmptyDraft(patientId = '') {
     symptoms: '',
     vitals: { bp: '', temp: '', pulse: '', spo2: '' },
     notes: '',
+    nextAppointmentAt: '',
+    nextAppointmentNotes: '',
     uploadedRx: null,
     uploadingRx: false,
     saving: false,
@@ -84,7 +97,7 @@ const VIEW_META = {
   },
   consultation: {
     title: 'New Patient Consultation',
-    subtitle: 'Record disease, upload prescription, order lab tests & set medicine instructions',
+    subtitle: 'Record disease, upload prescription, order lab tests, medicine schedule & next appointment',
   },
   patients: {
     title: 'Patients Directory',
@@ -100,10 +113,35 @@ const VIEW_META = {
   },
 };
 
-/* ---------------- Auth Screen ---------------- */
+const PATIENT_VIEW_META = {
+  overview: {
+    title: 'My Health Overview',
+    subtitle: 'Your next appointment, doctors met, active disease, tests & today’s medicine schedule',
+  },
+  doctors: {
+    title: 'Doctors I Met',
+    subtitle: 'Complete details of the doctors and clinics/hospitals you consulted',
+  },
+  schedule: {
+    title: 'Medicine Schedule (By Time & Date)',
+    subtitle: 'Exact dates and daily times to take your prescribed medicines',
+  },
+  records: {
+    title: 'Diseases, Lab Tests & Prescriptions',
+    subtitle: 'Your diagnosis history, recommended tests, uploaded Rx & printable summaries',
+  },
+  appointments: {
+    title: 'Next Appointments',
+    subtitle: 'Scheduled follow-up visits with your doctor and clinic details',
+  },
+};
+
+/* ---------------- Auth Screen (Doctor & Patient) ---------------- */
 
 function renderAuthScreen() {
   const screen = document.getElementById('authScreen');
+  const isDoctor = authPortal === 'doctor';
+
   screen.innerHTML = `
     <div class="auth-shell">
       <div class="auth-hero">
@@ -116,103 +154,197 @@ function renderAuthScreen() {
             </div>
             <div>
               <div style="font-size:20px;font-weight:800;color:#fff;">CarePulse HMS</div>
-              <div style="font-size:12px;color:#94a3b8;">Multi-Tenant Clinic &amp; Hospital SaaS</div>
+              <div style="font-size:12px;color:#94a3b8;">Clinic SaaS &amp; Patient Health Portal</div>
             </div>
           </div>
 
           <ul class="auth-feature-list">
-            <li>✓ <strong>Isolated Clinic Workspaces:</strong> Each hospital/clinic has private SQLite records &amp; encrypted session auth.</li>
-            <li>✓ <strong>Fast 60-Sec Consultation:</strong> Patient name, disease, prescription upload, required tests &amp; medicine timing.</li>
-            <li>✓ <strong>Secure File Vault:</strong> Uploaded Rx images/PDFs stored on server &amp; gated by clinic session.</li>
-            <li>✓ <strong>Print &amp; WhatsApp Ready:</strong> One-click digital prescription letterhead &amp; patient instructions.</li>
+            <li>✓ <strong>For Hospitals &amp; Doctors:</strong> Write patient disease, upload Rx, order lab tests, medicine timing &amp; next appointment.</li>
+            <li>✓ <strong>For Patients:</strong> Create your account with email &amp; password to view doctors met, diagnosis, recommended tests, daily medicine times &amp; next visit.</li>
+            <li>✓ <strong>Automatic Record Linking:</strong> Patient accounts automatically link to clinic visits matching your phone number or email.</li>
           </ul>
         </div>
 
         <div class="auth-demo-box">
           <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#94a3b8;margin-bottom:8px;">
-            Instant Demo Clinic Logins
+            ${isDoctor ? 'Instant Demo Clinic Logins' : 'Instant Demo Patient Logins'}
           </div>
           <div style="display:flex;flex-direction:column;gap:8px;">
-            <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-login="aarav@citycare.demo">
-              <span><strong>CityCare Clinic</strong> · Dr. Aarav Mehta</span>
-              <span class="badge badge-teal">Pro</span>
-            </button>
-            <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-login="priya@sunrise.demo">
-              <span><strong>Sunrise Hospital</strong> · Dr. Priya Nair</span>
-              <span class="badge badge-blue">Enterprise</span>
-            </button>
+            ${
+              isDoctor
+                ? `
+                  <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-doctor="aarav@citycare.demo">
+                    <span><strong>CityCare Clinic</strong> · Dr. Aarav Mehta</span>
+                    <span class="badge badge-teal">Pro</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-doctor="priya@sunrise.demo">
+                    <span><strong>Sunrise Hospital</strong> · Dr. Priya Nair</span>
+                    <span class="badge badge-blue">Enterprise</span>
+                  </button>
+                `
+                : `
+                  <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-patient="rohan@patient.demo">
+                    <span><strong>Rohan Kulkarni</strong> · Viral Fever &amp; Rx</span>
+                    <span class="badge badge-teal">Patient</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" style="justify-content:space-between;" data-demo-patient="ananya@patient.demo">
+                    <span><strong>Ananya Verma</strong> · Diabetes Follow-up</span>
+                    <span class="badge badge-blue">Patient</span>
+                  </button>
+                `
+            }
           </div>
         </div>
       </div>
 
       <div class="auth-panel">
+        <div class="role-switcher" role="tablist" aria-label="Choose portal">
+          <button type="button" class="role-pill ${isDoctor ? 'active' : ''}" data-auth-portal="doctor">
+            Doctor / Clinic Portal
+          </button>
+          <button type="button" class="role-pill ${!isDoctor ? 'active' : ''}" data-auth-portal="patient">
+            Patient Portal
+          </button>
+        </div>
+
         <div class="auth-tabs">
           <button type="button" class="btn btn-sm ${authTab === 'login' ? 'btn-primary' : 'btn-secondary'}" data-auth-tab="login">
-            Sign In to Clinic
+            Sign In
           </button>
           <button type="button" class="btn btn-sm ${authTab === 'register' ? 'btn-primary' : 'btn-secondary'}" data-auth-tab="register">
-            Register New Clinic / Hospital
+            ${isDoctor ? 'Register New Clinic / Hospital' : 'Create Patient Account'}
           </button>
         </div>
 
         ${
-          authTab === 'login'
-            ? `
-              <h2 style="margin:0 0 6px;font-size:20px;">Welcome back</h2>
-              <p style="margin:0 0 18px;font-size:13px;color:var(--text-muted);">Sign in with your doctor or staff credentials.</p>
-              <form id="loginForm" class="form-grid" style="grid-template-columns:1fr;">
-                <div class="field">
-                  <label for="loginEmail">Work Email</label>
-                  <input id="loginEmail" type="email" required placeholder="aarav@citycare.demo" />
-                </div>
-                <div class="field">
-                  <label for="loginPassword">Password</label>
-                  <input id="loginPassword" type="password" required placeholder="••••••••" />
-                </div>
-                <button type="submit" class="btn btn-primary" style="margin-top:4px;">Sign In</button>
-              </form>
-            `
-            : `
-              <h2 style="margin:0 0 6px;font-size:20px;">Create Clinic Workspace</h2>
-              <p style="margin:0 0 16px;font-size:13px;color:var(--text-muted);">Launch a dedicated, private workspace for your clinic or hospital.</p>
-              <form id="registerForm" class="form-grid">
-                <div class="field span-2">
-                  <label for="regClinicName">Hospital / Clinic Name *</label>
-                  <input id="regClinicName" type="text" required placeholder="e.g., Apex Care Clinic" />
-                </div>
-                <div class="field">
-                  <label for="regType">Facility Type</label>
-                  <select id="regType"><option>Clinic</option><option>Hospital</option></select>
-                </div>
-                <div class="field">
-                  <label for="regPlan">SaaS Plan</label>
-                  <select id="regPlan"><option>Starter</option><option>Pro</option><option>Enterprise</option></select>
-                </div>
-                <div class="field">
-                  <label for="regDoctorName">Doctor / Admin Name *</label>
-                  <input id="regDoctorName" type="text" required placeholder="Dr. Neha Kapoor, MD" />
-                </div>
-                <div class="field">
-                  <label for="regPhone">Clinic Phone</label>
-                  <input id="regPhone" type="tel" placeholder="+91 98..." />
-                </div>
-                <div class="field span-2">
-                  <label for="regEmail">Admin Email *</label>
-                  <input id="regEmail" type="email" required placeholder="doctor@apexclinic.com" />
-                </div>
-                <div class="field span-2">
-                  <label for="regPassword">Password (min 6 characters) *</label>
-                  <input id="regPassword" type="password" minlength="6" required placeholder="Create password" />
-                </div>
-                <div class="span-2">
-                  <button type="submit" class="btn btn-primary" style="width:100%;">Create Workspace &amp; Sign In</button>
-                </div>
-              </form>
-            `
+          isDoctor
+            ? renderDoctorAuthForm()
+            : renderPatientAuthForm()
         }
       </div>
     </div>
   `;
+
+  bindAuthEvents(screen);
+}
+
+function renderDoctorAuthForm() {
+  if (authTab === 'login') {
+    return `
+      <h2 style="margin:0 0 6px;font-size:20px;">Doctor / Clinic Sign In</h2>
+      <p style="margin:0 0 18px;font-size:13px;color:var(--text-muted);">Access your hospital or clinic workspace.</p>
+      <form id="loginForm" class="form-grid" style="grid-template-columns:1fr;">
+        <div class="field">
+          <label for="loginEmail">Work Email</label>
+          <input id="loginEmail" type="email" required placeholder="aarav@citycare.demo" />
+        </div>
+        <div class="field">
+          <label for="loginPassword">Password</label>
+          <input id="loginPassword" type="password" required placeholder="••••••••" />
+        </div>
+        <button type="submit" class="btn btn-primary" style="margin-top:4px;">Sign In</button>
+      </form>
+    `;
+  }
+  return `
+    <h2 style="margin:0 0 6px;font-size:20px;">Create Clinic Workspace</h2>
+    <p style="margin:0 0 16px;font-size:13px;color:var(--text-muted);">Launch a dedicated workspace for your clinic or hospital.</p>
+    <form id="registerForm" class="form-grid">
+      <div class="field span-2">
+        <label for="regClinicName">Hospital / Clinic Name *</label>
+        <input id="regClinicName" type="text" required placeholder="e.g., Apex Care Clinic" />
+      </div>
+      <div class="field">
+        <label for="regType">Facility Type</label>
+        <select id="regType"><option>Clinic</option><option>Hospital</option></select>
+      </div>
+      <div class="field">
+        <label for="regPlan">SaaS Plan</label>
+        <select id="regPlan"><option>Starter</option><option>Pro</option><option>Enterprise</option></select>
+      </div>
+      <div class="field">
+        <label for="regDoctorName">Doctor / Admin Name *</label>
+        <input id="regDoctorName" type="text" required placeholder="Dr. Neha Kapoor, MD" />
+      </div>
+      <div class="field">
+        <label for="regPhone">Clinic Phone</label>
+        <input id="regPhone" type="tel" placeholder="+91 98..." />
+      </div>
+      <div class="field span-2">
+        <label for="regEmail">Admin Email *</label>
+        <input id="regEmail" type="email" required placeholder="doctor@apexclinic.com" />
+      </div>
+      <div class="field span-2">
+        <label for="regPassword">Password (min 6 characters) *</label>
+        <input id="regPassword" type="password" minlength="6" required placeholder="Create password" />
+      </div>
+      <div class="span-2">
+        <button type="submit" class="btn btn-primary" style="width:100%;">Create Workspace &amp; Sign In</button>
+      </div>
+    </form>
+  `;
+}
+
+function renderPatientAuthForm() {
+  if (authTab === 'login') {
+    return `
+      <h2 style="margin:0 0 6px;font-size:20px;">Patient Sign In</h2>
+      <p style="margin:0 0 18px;font-size:13px;color:var(--text-muted);">Sign in with your email and password to view your doctors, disease, tests, medicine schedule &amp; next appointment.</p>
+      <form id="patientLoginForm" class="form-grid" style="grid-template-columns:1fr;">
+        <div class="field">
+          <label for="pLoginEmail">Email Address</label>
+          <input id="pLoginEmail" type="email" required placeholder="rohan@patient.demo" />
+        </div>
+        <div class="field">
+          <label for="pLoginPassword">Password</label>
+          <input id="pLoginPassword" type="password" required placeholder="••••••••" />
+        </div>
+        <button type="submit" class="btn btn-primary" style="margin-top:4px;">Sign In to My Health Portal</button>
+      </form>
+    `;
+  }
+  return `
+    <h2 style="margin:0 0 6px;font-size:20px;">Create Patient Account</h2>
+    <p style="margin:0 0 14px;font-size:13px;color:var(--text-muted);">Use the phone number or email registered at your clinic to automatically load your prescriptions &amp; appointments.</p>
+    <form id="patientRegisterForm" class="form-grid">
+      <div class="field span-2">
+        <label for="pRegName">Full Name *</label>
+        <input id="pRegName" type="text" required placeholder="e.g., Rohan Kulkarni" />
+      </div>
+      <div class="field">
+        <label for="pRegEmail">Email Address *</label>
+        <input id="pRegEmail" type="email" required placeholder="you@example.com" />
+      </div>
+      <div class="field">
+        <label for="pRegPhone">Phone Number *</label>
+        <input id="pRegPhone" type="tel" required placeholder="+91 98..." />
+      </div>
+      <div class="field">
+        <label for="pRegAge">Age</label>
+        <input id="pRegAge" type="number" min="0" max="120" placeholder="32" />
+      </div>
+      <div class="field">
+        <label for="pRegGender">Gender</label>
+        <select id="pRegGender"><option>Male</option><option>Female</option><option>Other</option></select>
+      </div>
+      <div class="field span-2">
+        <label for="pRegPassword">Password (min 6 characters) *</label>
+        <input id="pRegPassword" type="password" minlength="6" required placeholder="Create password" />
+      </div>
+      <div class="span-2">
+        <button type="submit" class="btn btn-primary" style="width:100%;">Create Patient Account &amp; Sign In</button>
+      </div>
+    </form>
+  `;
+}
+
+function bindAuthEvents(screen) {
+  screen.querySelectorAll('[data-auth-portal]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      authPortal = btn.dataset.authPortal;
+      renderAuthScreen();
+    })
+  );
 
   screen.querySelectorAll('[data-auth-tab]').forEach((btn) =>
     btn.addEventListener('click', () => {
@@ -221,13 +353,25 @@ function renderAuthScreen() {
     })
   );
 
-  screen.querySelectorAll('[data-demo-login]').forEach((btn) =>
+  screen.querySelectorAll('[data-demo-doctor]').forEach((btn) =>
     btn.addEventListener('click', async () => {
       try {
-        await login(btn.dataset.demoLogin, 'demo1234');
+        await login(btn.dataset.demoDoctor, 'demo1234');
         draft = createEmptyDraft();
         currentView = 'dashboard';
-        showToast('Signed in to demo workspace');
+        showToast('Signed in to demo clinic workspace');
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
+  );
+
+  screen.querySelectorAll('[data-demo-patient]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        await patientLogin(btn.dataset.demoPatient, 'demo1234');
+        patientView = 'overview';
+        showToast('Signed in to Patient Portal');
       } catch (err) {
         showToast(err.message);
       }
@@ -268,9 +412,506 @@ function renderAuthScreen() {
       showToast(err.message);
     }
   });
+
+  screen.querySelector('#patientLoginForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await patientLogin(
+        screen.querySelector('#pLoginEmail').value.trim(),
+        screen.querySelector('#pLoginPassword').value
+      );
+      patientView = 'overview';
+      showToast('Welcome to your Patient Health Portal');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  screen.querySelector('#patientRegisterForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await patientRegister({
+        fullName: screen.querySelector('#pRegName').value.trim(),
+        email: screen.querySelector('#pRegEmail').value.trim(),
+        phone: screen.querySelector('#pRegPhone').value.trim(),
+        age: screen.querySelector('#pRegAge').value,
+        gender: screen.querySelector('#pRegGender').value,
+        password: screen.querySelector('#pRegPassword').value,
+      });
+      patientView = 'overview';
+      showToast('Patient account created!');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 }
 
-/* ---------------- Sidebar & Topbar ---------------- */
+/* ---------------- Patient Portal UI ---------------- */
+
+function renderPatientPortal() {
+  const acc = getPatientAccount();
+  const dash = getPatientDashboard();
+  if (!acc || !dash) return;
+
+  document.getElementById('patientPortalName').textContent = acc.fullName;
+  document.getElementById('patientPortalMeta').innerHTML = `
+    <span>${escapeHtml(acc.email)}</span>
+    <span class="badge badge-teal">${escapeHtml(acc.bloodGroup || 'Patient')}</span>
+  `;
+
+  document.querySelectorAll('[data-pview]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.pview === patientView);
+  });
+
+  const meta = PATIENT_VIEW_META[patientView] || PATIENT_VIEW_META.overview;
+  document.getElementById('patientPageTitle').textContent = meta.title;
+  document.getElementById('patientPageSubtitle').textContent = meta.subtitle;
+
+  const container = document.getElementById('patientMainContent');
+  if (patientView === 'overview') renderPatientOverview(container, acc, dash);
+  else if (patientView === 'doctors') renderPatientDoctors(container, dash);
+  else if (patientView === 'schedule') renderPatientSchedule(container, dash);
+  else if (patientView === 'records') renderPatientRecords(container, acc, dash);
+  else if (patientView === 'appointments') renderPatientAppointments(container, dash);
+}
+
+function getNextAppointment(dash) {
+  const upcoming = (dash.upcomingAppointments || []).filter(
+    (a) => new Date(a.appointmentAt).getTime() >= Date.now() - 24 * 60 * 60 * 1000
+  );
+  return upcoming[0] || (dash.upcomingAppointments || [])[0] || null;
+}
+
+function renderPatientOverview(container, acc, dash) {
+  const visits = dash.visits || [];
+  const doctors = dash.doctorsMet || [];
+  const nextAppt = getNextAppointment(dash);
+  const latestVisit = visits[0] || null;
+
+  const allTests = visits.flatMap((v) =>
+    (v.tests || []).map((t) => ({ ...t, disease: v.disease, doctorName: v.doctor.name, visitDate: v.visitDate }))
+  );
+  const totalMeds = visits.reduce((sum, v) => sum + (v.medicines?.length || 0), 0);
+  const todaySchedule = latestVisit ? buildMedicineSchedule(latestVisit)[0] : null;
+
+  container.innerHTML = `
+    ${
+      nextAppt
+        ? `
+          <div class="appt-banner">
+            <div>
+              <div class="appt-banner-label">Your Next Doctor Appointment (${escapeHtml(formatCountdown(nextAppt.appointmentAt))})</div>
+              <div class="appt-banner-date">${escapeHtml(formatDateTime(nextAppt.appointmentAt))}</div>
+              <div style="font-size:14px;">
+                <strong>${escapeHtml(nextAppt.doctor.name)}</strong> (${escapeHtml(nextAppt.doctor.specialization)}) · ${escapeHtml(nextAppt.doctor.clinicName)}
+              </div>
+              <div style="font-size:12.5px;opacity:0.9;margin-top:4px;">
+                ${escapeHtml(nextAppt.doctor.clinicAddress || '')} ${nextAppt.doctor.clinicPhone ? `· ${escapeHtml(nextAppt.doctor.clinicPhone)}` : ''}
+                ${nextAppt.notes ? `<br/><strong>Note:</strong> ${escapeHtml(nextAppt.notes)}` : ''}
+              </div>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="viewAllApptsBtn">All Appointments</button>
+          </div>
+        `
+        : `
+          <div class="card" style="margin-bottom:18px;">
+            <div class="card-body" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+              <div>
+                <strong>No upcoming appointment scheduled yet</strong>
+                <div style="font-size:13px;color:var(--text-muted);">When your doctor schedules a follow-up visit, the date, time, and clinic info will appear here.</div>
+              </div>
+            </div>
+          </div>
+        `
+    }
+
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">Doctors Met</div>
+        <div class="stat-value">${doctors.length}</div>
+        <div class="stat-hint">Across linked clinics</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Consultations</div>
+        <div class="stat-value">${visits.length}</div>
+        <div class="stat-hint">Diagnosed visits</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Recommended Tests</div>
+        <div class="stat-value">${allTests.length}</div>
+        <div class="stat-hint">${allTests.filter((t) => t.status !== 'Completed').length} pending</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Prescribed Medicines</div>
+        <div class="stat-value">${totalMeds}</div>
+        <div class="stat-hint">With time &amp; food schedule</div>
+      </div>
+    </div>
+
+    ${
+      visits.length === 0
+        ? `
+          <div class="card">
+            <div class="card-body empty-state">
+              <strong>No clinic records linked to ${escapeHtml(acc.phone)} / ${escapeHtml(acc.email)} yet.</strong>
+              <p style="margin:6px 0 0;">Once your doctor creates a consultation using your phone number or email, your disease, doctor info, tests, medicines &amp; appointment will appear here automatically.</p>
+            </div>
+          </div>
+        `
+        : `
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">Latest Diagnosis &amp; Doctor Met</h2>
+                <button class="btn btn-secondary btn-sm" id="openLatestRxBtn">Print / View Rx</button>
+              </div>
+              <div class="card-body">
+                <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(formatDateTime(latestVisit.visitDate))}</div>
+                <div style="font-size:18px;font-weight:700;margin:4px 0 6px;color:var(--primary-ink);">${escapeHtml(latestVisit.disease)}</div>
+                ${latestVisit.symptoms ? `<div style="font-size:13px;margin-bottom:10px;"><strong>Symptoms:</strong> ${escapeHtml(latestVisit.symptoms)}</div>` : ''}
+
+                <div style="background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;">
+                  <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">Doctor You Met</div>
+                  <div style="font-weight:700;margin-top:3px;">${escapeHtml(latestVisit.doctor.name)}</div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">
+                    ${escapeHtml(latestVisit.doctor.specialization)} · Reg: ${escapeHtml(latestVisit.doctor.regNo || '—')}
+                  </div>
+                  <div style="font-size:12.5px;margin-top:4px;">
+                    <strong>${escapeHtml(latestVisit.doctor.clinicName)}</strong> — ${escapeHtml(latestVisit.doctor.clinicAddress || '')} (${escapeHtml(latestVisit.doctor.clinicPhone || '')})
+                  </div>
+                </div>
+
+                <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px;">Recommended Tests</div>
+                ${
+                  latestVisit.tests.length === 0
+                    ? `<div style="font-size:13px;color:var(--text-muted);">No tests recommended.</div>`
+                    : latestVisit.tests
+                        .map(
+                          (t) => `
+                          <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px;">
+                            <div>
+                              <strong>${escapeHtml(t.name)}</strong>
+                              ${t.instructions ? `<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(t.instructions)}</div>` : ''}
+                            </div>
+                            <span class="badge ${t.status === 'Completed' ? 'badge-green' : 'badge-amber'}">${escapeHtml(t.status)}</span>
+                          </div>
+                        `
+                        )
+                        .join('')
+                }
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">Daily Medicine Schedule</h2>
+                <button class="btn btn-primary btn-sm" id="openFullScheduleBtn">Full Date &amp; Time Plan</button>
+              </div>
+              <div class="card-body">
+                ${
+                  !todaySchedule || todaySchedule.items.length === 0
+                    ? `<div class="empty-state">No medicines prescribed yet.</div>`
+                    : `
+                      <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+                        Day 1 (${escapeHtml(todaySchedule.dateLabel)}) — Follow exact meal instructions:
+                      </div>
+                      ${todaySchedule.items
+                        .map(
+                          (item) => `
+                          <div style="padding:10px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;background:var(--surface-alt);">
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                              <span class="badge badge-teal">${escapeHtml(item.slot)} · ${escapeHtml(item.time)}</span>
+                              <span class="badge badge-blue">${escapeHtml(item.howToTake)}</span>
+                            </div>
+                            <div style="font-weight:700;margin-top:6px;">${escapeHtml(item.medicineName)} — ${escapeHtml(item.dosage)}</div>
+                            ${item.notes ? `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${escapeHtml(item.notes)}</div>` : ''}
+                          </div>
+                        `
+                        )
+                        .join('')}
+                    `
+                }
+              </div>
+            </div>
+          </div>
+        `
+    }
+  `;
+
+  container.querySelector('#viewAllApptsBtn')?.addEventListener('click', () => {
+    patientView = 'appointments';
+    renderPatientPortal();
+  });
+  container.querySelector('#openFullScheduleBtn')?.addEventListener('click', () => {
+    patientView = 'schedule';
+    renderPatientPortal();
+  });
+  container.querySelector('#openLatestRxBtn')?.addEventListener('click', () => {
+    if (latestVisit) openPatientRxModal(acc, latestVisit);
+  });
+}
+
+function renderPatientDoctors(container, dash) {
+  const doctors = dash.doctorsMet || [];
+  if (doctors.length === 0) {
+    container.innerHTML = `<div class="card"><div class="card-body empty-state">No doctor consultations linked to your account yet.</div></div>`;
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="doctor-grid">
+      ${doctors
+        .map(
+          (d) => `
+          <div class="doctor-card">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+              <div>
+                <div style="font-size:17px;font-weight:700;color:var(--primary-ink);">${escapeHtml(d.name)}</div>
+                <div style="font-size:13px;color:var(--text-muted);">${escapeHtml(d.specialization)}</div>
+              </div>
+              <span class="badge badge-teal">${d.visitCount} Visit${d.visitCount === 1 ? '' : 's'}</span>
+            </div>
+            <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);font-size:13px;display:flex;flex-direction:column;gap:5px;">
+              <div><strong>Clinic / Hospital:</strong> ${escapeHtml(d.clinicName)} (${escapeHtml(d.clinicType)})</div>
+              <div><strong>Medical Reg. No:</strong> ${escapeHtml(d.regNo || '—')}</div>
+              <div><strong>Clinic Phone:</strong> ${escapeHtml(d.clinicPhone || '—')}</div>
+              <div><strong>Address:</strong> ${escapeHtml(d.clinicAddress || '—')}</div>
+              <div><strong>Last Visit:</strong> ${escapeHtml(formatDate(d.lastVisitDate))} — <em>${escapeHtml(d.lastDisease)}</em></div>
+            </div>
+          </div>
+        `
+        )
+        .join('')}
+    </div>
+  `;
+}
+
+function renderPatientSchedule(container, dash) {
+  const visits = dash.visits || [];
+  const visitsWithMeds = visits.filter((v) => v.medicines && v.medicines.length > 0);
+
+  if (visitsWithMeds.length === 0) {
+    container.innerHTML = `<div class="card"><div class="card-body empty-state">No medicine prescriptions found yet.</div></div>`;
+    return;
+  }
+
+  container.innerHTML = visitsWithMeds
+    .map((v) => {
+      const days = buildMedicineSchedule(v);
+      return `
+        <div class="card" style="margin-bottom:18px;">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">${escapeHtml(v.disease)}</h2>
+              <div style="font-size:12px;color:var(--text-muted);">
+                Prescribed by ${escapeHtml(v.doctor.name)} (${escapeHtml(v.doctor.clinicName)}) on ${escapeHtml(formatDate(v.visitDate))}
+              </div>
+            </div>
+            <span class="badge badge-teal">${v.medicines.length} Medicine${v.medicines.length === 1 ? '' : 's'}</span>
+          </div>
+          <div class="card-body">
+            ${days
+              .map(
+                (day) => `
+                <div class="schedule-day-card">
+                  <div class="schedule-day-header">
+                    <span>${escapeHtml(day.dateLabel)}</span>
+                    <span class="badge badge-slate">${day.items.length} Dose${day.items.length === 1 ? '' : 's'}</span>
+                  </div>
+                  ${day.items
+                    .map(
+                      (item) => `
+                      <div class="schedule-slot-row">
+                        <div>
+                          <span class="badge badge-teal">${escapeHtml(item.slot)}</span>
+                          <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">${escapeHtml(item.time)}</div>
+                        </div>
+                        <div>
+                          <strong>${escapeHtml(item.medicineName)}</strong>
+                          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(item.dosage)} · ${item.totalDays}-day course</div>
+                        </div>
+                        <div>
+                          <span class="badge badge-blue">${escapeHtml(item.howToTake)}</span>
+                        </div>
+                        <div style="font-size:12.5px;color:var(--text-muted);">
+                          ${escapeHtml(item.notes || 'Take as prescribed')}
+                        </div>
+                      </div>
+                    `
+                    )
+                    .join('')}
+                </div>
+              `
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderPatientRecords(container, acc, dash) {
+  const visits = dash.visits || [];
+  if (visits.length === 0) {
+    container.innerHTML = `<div class="card"><div class="card-body empty-state">No consultation records found yet.</div></div>`;
+    return;
+  }
+
+  container.innerHTML = visits
+    .map(
+      (v) => `
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">${escapeHtml(v.disease)}</h2>
+            <div style="font-size:12px;color:var(--text-muted);">
+              ${escapeHtml(formatDateTime(v.visitDate))} · ${escapeHtml(v.doctor.name)} (${escapeHtml(v.doctor.clinicName)})
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            ${
+              v.uploadedRx
+                ? `<button class="btn btn-secondary btn-sm" data-pat-upload="${escapeHtml(v.id)}">View Uploaded Rx</button>`
+                : ''
+            }
+            <button class="btn btn-primary btn-sm" data-pat-print="${escapeHtml(v.id)}">Print / View Summary</button>
+          </div>
+        </div>
+        <div class="card-body">
+          ${v.symptoms ? `<div style="font-size:13.5px;margin-bottom:8px;"><strong>Symptoms:</strong> ${escapeHtml(v.symptoms)}</div>` : ''}
+          ${
+            v.vitals && (v.vitals.bp || v.vitals.temp || v.vitals.pulse || v.vitals.spo2)
+              ? `<div style="font-size:13px;margin-bottom:10px;color:var(--text-muted);">
+                  <strong>Vitals:</strong>
+                  ${v.vitals.bp ? `BP ${escapeHtml(v.vitals.bp)} · ` : ''}
+                  ${v.vitals.temp ? `Temp ${escapeHtml(v.vitals.temp)} · ` : ''}
+                  ${v.vitals.pulse ? `Pulse ${escapeHtml(v.vitals.pulse)} · ` : ''}
+                  ${v.vitals.spo2 ? `SpO2 ${escapeHtml(v.vitals.spo2)}` : ''}
+                </div>`
+              : ''
+          }
+
+          <div class="grid-2">
+            <div>
+              <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px;">Recommended Lab Tests</div>
+              ${
+                v.tests.length === 0
+                  ? `<div style="font-size:13px;color:var(--text-muted);">None ordered</div>`
+                  : v.tests
+                      .map(
+                        (t) => `
+                        <div style="padding:7px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                          <div>
+                            <strong>${escapeHtml(t.name)}</strong>
+                            ${t.instructions ? `<div style="font-size:12px;color:var(--text-muted);">${escapeHtml(t.instructions)}</div>` : ''}
+                          </div>
+                          <span class="badge ${t.status === 'Completed' ? 'badge-green' : 'badge-amber'}">${escapeHtml(t.status)}</span>
+                        </div>
+                      `
+                      )
+                      .join('')
+              }
+            </div>
+
+            <div>
+              <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px;">Medicines &amp; How to Take</div>
+              ${
+                v.medicines.length === 0
+                  ? `<div style="font-size:13px;color:var(--text-muted);">None listed</div>`
+                  : v.medicines
+                      .map(
+                        (m) => `
+                        <div style="padding:7px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:var(--surface-alt);">
+                          <strong>${escapeHtml(m.name)}</strong> (${escapeHtml(m.dosage)})
+                          <div style="font-size:12.5px;color:var(--primary-ink);font-weight:600;">
+                            ${escapeHtml(m.frequency)} · ${escapeHtml(m.howToTake)} · ${escapeHtml(m.duration)}
+                          </div>
+                          ${m.notes ? `<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(m.notes)}</div>` : ''}
+                        </div>
+                      `
+                      )
+                      .join('')
+              }
+            </div>
+          </div>
+
+          ${v.notes ? `<div style="margin-top:10px;font-size:13px;"><strong>Doctor Advice:</strong> ${escapeHtml(v.notes)}</div>` : ''}
+          ${
+            v.nextAppointmentAt
+              ? `<div style="margin-top:10px;font-size:13px;"><span class="badge badge-teal">Next Appointment: ${escapeHtml(formatDateTime(v.nextAppointmentAt))}</span> ${escapeHtml(v.nextAppointmentNotes || '')}</div>`
+              : ''
+          }
+        </div>
+      </div>
+    `
+    )
+    .join('');
+
+  container.querySelectorAll('[data-pat-upload]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const visit = visits.find((item) => item.id === btn.dataset.patUpload);
+      if (visit && visit.uploadedRx) openAttachmentModal(visit.uploadedRx);
+    })
+  );
+  container.querySelectorAll('[data-pat-print]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const visit = visits.find((item) => item.id === btn.dataset.patPrint);
+      if (visit) openPatientRxModal(acc, visit);
+    })
+  );
+}
+
+function renderPatientAppointments(container, dash) {
+  const appts = dash.upcomingAppointments || [];
+  if (appts.length === 0) {
+    container.innerHTML = `<div class="card"><div class="card-body empty-state">You have no upcoming or scheduled appointments yet.</div></div>`;
+    return;
+  }
+
+  container.innerHTML = appts
+    .map(
+      (a) => `
+      <div class="card" style="margin-bottom:14px;">
+        <div class="card-body" style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;">
+          <div>
+            <span class="badge badge-teal">${escapeHtml(formatCountdown(a.appointmentAt))}</span>
+            <h3 style="margin:8px 0 4px;font-size:18px;">${escapeHtml(formatDateTime(a.appointmentAt))}</h3>
+            <div style="font-weight:600;">${escapeHtml(a.doctor.name)} · ${escapeHtml(a.doctor.specialization)}</div>
+            <div style="font-size:13px;color:var(--text-muted);margin-top:3px;">
+              ${escapeHtml(a.doctor.clinicName)} — ${escapeHtml(a.doctor.clinicAddress || '')} (${escapeHtml(a.doctor.clinicPhone || '')})
+            </div>
+            <div style="font-size:13px;margin-top:8px;">
+              <strong>Related Diagnosis:</strong> ${escapeHtml(a.disease)}
+              ${a.notes ? `<br/><strong>Instructions:</strong> ${escapeHtml(a.notes)}` : ''}
+            </div>
+          </div>
+        </div>
+      </div>
+    `
+    )
+    .join('');
+}
+
+function openPatientRxModal(acc, visit) {
+  const clinicObj = {
+    name: visit.doctor.clinicName,
+    address: visit.doctor.clinicAddress,
+    phone: visit.doctor.clinicPhone,
+    doctorName: visit.doctor.name,
+    specialization: visit.doctor.specialization,
+    regNo: visit.doctor.regNo,
+  };
+  const patObj = {
+    fullName: acc.fullName,
+    age: acc.age,
+    gender: acc.gender,
+    phone: acc.phone,
+  };
+  renderPrintableRxModal(clinicObj, patObj, visit);
+}
+
+/* ---------------- Doctor Sidebar & Topbar ---------------- */
 
 function renderSidebar() {
   const clinic = getActiveClinic();
@@ -298,7 +939,7 @@ function renderSidebar() {
     </div>
   `;
 
-  document.querySelectorAll('.nav-item').forEach((btn) => {
+  document.querySelectorAll('[data-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === currentView);
   });
 
@@ -316,7 +957,7 @@ function navigate(view, options = {}) {
   render();
 }
 
-/* ---------------- Dashboard View ---------------- */
+/* ---------------- Doctor Dashboard View ---------------- */
 
 function renderDashboard(container) {
   const clinic = getActiveClinic();
@@ -519,6 +1160,10 @@ function renderConsultation(container) {
                       <input id="qpPhone" type="tel" placeholder="+91 98..." value="${escapeHtml(draft.quickPatient.phone)}" />
                     </div>
                     <div class="field">
+                      <label for="qpEmail">Patient Email (Optional)</label>
+                      <input id="qpEmail" type="email" placeholder="patient@example.com" value="${escapeHtml(draft.quickPatient.email)}" />
+                    </div>
+                    <div class="field">
                       <label for="qpBlood">Blood Group</label>
                       <select id="qpBlood">
                         ${['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'Unknown']
@@ -526,7 +1171,7 @@ function renderConsultation(container) {
                           .join('')}
                       </select>
                     </div>
-                    <div class="field">
+                    <div class="field span-2">
                       <label for="qpAllergies">Allergies</label>
                       <input id="qpAllergies" type="text" placeholder="e.g., Penicillin or None" value="${escapeHtml(draft.quickPatient.allergies)}" />
                     </div>
@@ -610,7 +1255,7 @@ function renderConsultation(container) {
             <div id="rxDropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload prescription file">
               <input id="rxFileInput" type="file" accept="image/png,image/jpeg,image/webp,.pdf" class="hidden" />
               <div class="dropzone-title">Click to upload or drag &amp; drop prescription here</div>
-              <div class="dropzone-sub">PNG, JPG, WEBP, or PDF up to 8 MB (stored privately for your clinic only)</div>
+              <div class="dropzone-sub">PNG, JPG, WEBP, or PDF up to 8 MB (accessible to clinic &amp; patient)</div>
             </div>
             <div id="rxUploadPreview"></div>
           </div>
@@ -645,6 +1290,24 @@ function renderConsultation(container) {
               ).join('')}
             </div>
             <div id="medsBuilderList" class="builder-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="step-num">6</span> Next Follow-Up Appointment</h2>
+          </div>
+          <div class="card-body">
+            <div class="form-grid">
+              <div class="field">
+                <label for="nextApptAt">Next Appointment Date &amp; Time</label>
+                <input id="nextApptAt" type="datetime-local" value="${escapeHtml(draft.nextAppointmentAt)}" />
+              </div>
+              <div class="field">
+                <label for="nextApptNotes">Appointment Purpose / Note</label>
+                <input id="nextApptNotes" type="text" placeholder="e.g., Review blood test reports" value="${escapeHtml(draft.nextAppointmentNotes)}" />
+              </div>
+            </div>
           </div>
         </div>
 
@@ -698,6 +1361,7 @@ function bindConsultationEvents(container) {
     bindQp('#qpAge', 'age');
     bindQp('#qpGender', 'gender');
     bindQp('#qpPhone', 'phone');
+    bindQp('#qpEmail', 'email');
     bindQp('#qpBlood', 'bloodGroup');
     bindQp('#qpAllergies', 'allergies');
   }
@@ -739,8 +1403,15 @@ function bindConsultationEvents(container) {
     draft.notes = e.target.value;
     renderLivePreview();
   });
+  container.querySelector('#nextApptAt').addEventListener('input', (e) => {
+    draft.nextAppointmentAt = e.target.value;
+    renderLivePreview();
+  });
+  container.querySelector('#nextApptNotes').addEventListener('input', (e) => {
+    draft.nextAppointmentNotes = e.target.value;
+    renderLivePreview();
+  });
 
-  // Upload Prescription to Backend File Vault
   const dropzone = container.querySelector('#rxDropzone');
   const fileInput = container.querySelector('#rxFileInput');
 
@@ -1068,7 +1739,7 @@ function renderLivePreview() {
       }
     </div>
 
-    <div>
+    <div style="margin-bottom:10px;">
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">Medicines &amp; How to Take (${validMeds.length})</div>
       ${
         validMeds.length === 0
@@ -1090,6 +1761,17 @@ function renderLivePreview() {
             </div>`
       }
     </div>
+
+    ${
+      draft.nextAppointmentAt
+        ? `
+          <div style="padding:8px 10px;background:#f0fdfa;border:1px solid var(--primary-soft);border-radius:8px;font-size:12.5px;">
+            <strong>Next Appointment:</strong> ${escapeHtml(formatDateTime(draft.nextAppointmentAt))}
+            ${draft.nextAppointmentNotes ? `<div style="color:var(--text-muted);">${escapeHtml(draft.nextAppointmentNotes)}</div>` : ''}
+          </div>
+        `
+        : ''
+    }
   `;
 }
 
@@ -1139,12 +1821,16 @@ async function saveDraftConsultation(container) {
         notes: m.notes.trim(),
       }));
 
+    const nextApptIso = draft.nextAppointmentAt ? new Date(draft.nextAppointmentAt).toISOString() : '';
+
     const visit = await createVisit({
       patientId: targetPatientId,
       disease: draft.disease,
       symptoms: draft.symptoms,
       vitals: draft.vitals,
       notes: draft.notes,
+      nextAppointmentAt: nextApptIso,
+      nextAppointmentNotes: draft.nextAppointmentNotes,
       uploadedRxId: draft.uploadedRx ? draft.uploadedRx.id : null,
       tests: cleanTests,
       medicines: cleanMeds,
@@ -1189,7 +1875,7 @@ function renderPatients(container) {
                   <tr>
                     <th>Patient Name</th>
                     <th>Demographics</th>
-                    <th>Phone</th>
+                    <th>Contact</th>
                     <th>Allergies &amp; Blood</th>
                     <th>Visits &amp; Last Disease</th>
                     <th>Actions</th>
@@ -1204,7 +1890,10 @@ function renderPatients(container) {
                         <tr class="clickable">
                           <td><strong>${escapeHtml(p.fullName)}</strong></td>
                           <td>${escapeHtml(p.age)} yrs · ${escapeHtml(p.gender)}</td>
-                          <td>${escapeHtml(p.phone)}</td>
+                          <td>
+                            ${escapeHtml(p.phone)}
+                            ${p.email ? `<div style="font-size:12px;color:var(--text-muted);">${escapeHtml(p.email)}</div>` : ''}
+                          </td>
                           <td>
                             <span class="badge badge-slate">${escapeHtml(p.bloodGroup)}</span>
                             <span style="font-size:12px;color:var(--text-muted);display:block;margin-top:3px;">Allergy: ${escapeHtml(p.allergies)}</span>
@@ -1295,6 +1984,11 @@ function renderVisits(container) {
                           <td>
                             <strong>${escapeHtml(p ? p.fullName : 'Unknown')}</strong>
                             <div style="font-size:12px;color:var(--text-muted);">${formatDateTime(v.visitDate)}</div>
+                            ${
+                              v.nextAppointmentAt
+                                ? `<div style="font-size:11.5px;color:var(--primary-ink);margin-top:3px;">Next: ${escapeHtml(formatDateTime(v.nextAppointmentAt))}</div>`
+                                : ''
+                            }
                           </td>
                           <td>
                             <div style="font-weight:600;">${escapeHtml(v.disease)}</div>
@@ -1455,7 +2149,7 @@ function renderSettings(container) {
                   <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);">
                     <div>
                       <strong>${escapeHtml(m.name)}</strong>
-                      <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.email)}</div>
+                      <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.email)}${m.specialization ? ` · ${escapeHtml(m.specialization)}` : ''}</div>
                     </div>
                     <span class="badge badge-slate">${escapeHtml(m.role)}</span>
                   </div>
@@ -1477,10 +2171,14 @@ function renderSettings(container) {
                       <select id="tmRole"><option value="doctor">Doctor</option><option value="staff">Staff / Reception</option><option value="admin">Admin</option></select>
                     </div>
                     <div class="field">
+                      <label for="tmSpec">Specialization</label>
+                      <input id="tmSpec" type="text" placeholder="e.g., Pediatrics" />
+                    </div>
+                    <div class="field">
                       <label for="tmEmail">Email *</label>
                       <input id="tmEmail" type="email" required placeholder="sanjay@clinic.com" />
                     </div>
-                    <div class="field">
+                    <div class="field span-2">
                       <label for="tmPass">Password (min 6 chars) *</label>
                       <input id="tmPass" type="password" minlength="6" required placeholder="Password" />
                     </div>
@@ -1553,6 +2251,7 @@ function renderSettings(container) {
       const m = await addTeamMember({
         name: container.querySelector('#tmName').value.trim(),
         role: container.querySelector('#tmRole').value,
+        specialization: container.querySelector('#tmSpec').value.trim(),
         email: container.querySelector('#tmEmail').value.trim(),
         password: container.querySelector('#tmPass').value,
       });
@@ -1622,13 +2321,17 @@ function openAddPatientModal() {
             <input id="mpPhone" type="tel" required placeholder="+91 98..." />
           </div>
           <div class="field">
+            <label for="mpEmail">Patient Email (Optional)</label>
+            <input id="mpEmail" type="email" placeholder="meera@example.com" />
+          </div>
+          <div class="field">
             <label for="mpBlood">Blood Group</label>
             <select id="mpBlood">
               <option>O+</option><option>O-</option><option>A+</option><option>A-</option>
               <option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>Unknown</option>
             </select>
           </div>
-          <div class="field span-2">
+          <div class="field">
             <label for="mpAllergies">Known Allergies</label>
             <input id="mpAllergies" type="text" placeholder="e.g., Sulfa drugs, None known" />
           </div>
@@ -1649,6 +2352,7 @@ function openAddPatientModal() {
         age: document.getElementById('mpAge').value,
         gender: document.getElementById('mpGender').value,
         phone: document.getElementById('mpPhone').value,
+        email: document.getElementById('mpEmail').value,
         bloodGroup: document.getElementById('mpBlood').value,
         allergies: document.getElementById('mpAllergies').value,
       });
@@ -1713,6 +2417,11 @@ function openPatientHistoryModal(patientId) {
                         : ''
                     }
                     ${
+                      v.nextAppointmentAt
+                        ? `<div style="font-size:12.5px;margin-top:8px;color:var(--primary-ink);"><strong>Next Appointment:</strong> ${escapeHtml(formatDateTime(v.nextAppointmentAt))}</div>`
+                        : ''
+                    }
+                    ${
                       v.uploadedRx
                         ? `<div style="margin-top:8px;"><span class="badge badge-blue">Uploaded Rx: ${escapeHtml(v.uploadedRx.name)}</span></div>`
                         : ''
@@ -1746,7 +2455,10 @@ function openVisitRxModal(visitId) {
     phone: '—',
     bloodGroup: '—',
   };
+  renderPrintableRxModal(clinic, patient, visit);
+}
 
+function renderPrintableRxModal(clinic, patient, visit) {
   openModal(`
     <div class="modal-card">
       <div class="modal-header no-print">
@@ -1762,12 +2474,12 @@ function openVisitRxModal(visitId) {
           <div class="rx-header">
             <div>
               <div class="rx-clinic-name">${escapeHtml(clinic.name)}</div>
-              <div style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(clinic.address)} · ${escapeHtml(clinic.phone)}</div>
+              <div style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(clinic.address || '')} · ${escapeHtml(clinic.phone || '')}</div>
             </div>
             <div style="text-align:right;">
-              <div style="font-weight:700;">${escapeHtml(clinic.doctorName)}</div>
-              <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(clinic.specialization)}</div>
-              <div style="font-size:11.5px;color:var(--text-muted);">Reg: ${escapeHtml(clinic.regNo)}</div>
+              <div style="font-weight:700;">${escapeHtml(visit.doctor?.name || clinic.doctorName)}</div>
+              <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(visit.doctor?.specialization || clinic.specialization)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">Reg: ${escapeHtml(clinic.regNo || '—')}</div>
             </div>
           </div>
 
@@ -1867,6 +2579,18 @@ function openVisitRxModal(visitId) {
           }
 
           ${
+            visit.nextAppointmentAt
+              ? `
+                <div class="rx-section-title">Next Follow-Up Appointment</div>
+                <div style="font-size:13.5px;font-weight:700;color:var(--primary-ink);">
+                  ${escapeHtml(formatDateTime(visit.nextAppointmentAt))}
+                  ${visit.nextAppointmentNotes ? ` — <span style="font-weight:400;color:var(--text);">${escapeHtml(visit.nextAppointmentNotes)}</span>` : ''}
+                </div>
+              `
+              : ''
+          }
+
+          ${
             visit.uploadedRx
               ? `
                 <div class="rx-section-title">Uploaded Prescription Attachment</div>
@@ -1885,7 +2609,15 @@ function openVisitRxModal(visitId) {
   `);
 
   document.getElementById('printRxBtn').addEventListener('click', () => window.print());
-  document.getElementById('copyRxWhatsappBtn').addEventListener('click', () => copyVisitSummary(visit.id));
+  document.getElementById('copyRxWhatsappBtn').addEventListener('click', async () => {
+    const text = buildPatientWhatsappSummary(clinic, patient, visit);
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Patient instructions copied for WhatsApp / SMS!');
+    } catch {
+      showToast('Copy failed — use Print / Save PDF instead.');
+    }
+  });
 }
 
 function openAttachmentModal(rx) {
@@ -1927,31 +2659,43 @@ function render() {
   const state = getState();
   const authEl = document.getElementById('authScreen');
   const appEl = document.getElementById('app');
+  const patEl = document.getElementById('patientApp');
 
   if (state.loading) {
     authEl.classList.remove('hidden');
     appEl.classList.add('hidden');
-    authEl.innerHTML = `<div style="font-weight:600;color:var(--text-muted);">Connecting to CarePulse Workspace...</div>`;
+    patEl.classList.add('hidden');
+    authEl.innerHTML = `<div style="font-weight:600;color:var(--text-muted);">Connecting to CarePulse...</div>`;
     return;
   }
 
-  if (!state.user || !state.clinic) {
+  if (state.mode === 'patient' && state.patientAccount) {
+    authEl.classList.add('hidden');
     appEl.classList.add('hidden');
-    authEl.classList.remove('hidden');
-    renderAuthScreen();
+    patEl.classList.remove('hidden');
+    renderPatientPortal();
     return;
   }
 
-  authEl.classList.add('hidden');
-  appEl.classList.remove('hidden');
-  renderSidebar();
+  if (state.mode === 'doctor' && state.user && state.clinic) {
+    authEl.classList.add('hidden');
+    patEl.classList.add('hidden');
+    appEl.classList.remove('hidden');
+    renderSidebar();
 
-  const container = document.getElementById('mainContent');
-  if (currentView === 'dashboard') renderDashboard(container);
-  else if (currentView === 'consultation') renderConsultation(container);
-  else if (currentView === 'patients') renderPatients(container);
-  else if (currentView === 'visits') renderVisits(container);
-  else if (currentView === 'settings') renderSettings(container);
+    const container = document.getElementById('mainContent');
+    if (currentView === 'dashboard') renderDashboard(container);
+    else if (currentView === 'consultation') renderConsultation(container);
+    else if (currentView === 'patients') renderPatients(container);
+    else if (currentView === 'visits') renderVisits(container);
+    else if (currentView === 'settings') renderSettings(container);
+    return;
+  }
+
+  appEl.classList.add('hidden');
+  patEl.classList.add('hidden');
+  authEl.classList.remove('hidden');
+  renderAuthScreen();
 }
 
 function init() {
@@ -1963,13 +2707,34 @@ function init() {
     showToast('Signed out');
   });
 
+  document.getElementById('patientLogoutBtn').addEventListener('click', async () => {
+    await patientLogout();
+    showToast('Signed out from Patient Portal');
+  });
+
+  document.getElementById('refreshPatientBtn').addEventListener('click', async () => {
+    await refreshPatientDashboard();
+    showToast('Records refreshed');
+  });
+
   document.getElementById('quickConsultBtn').addEventListener('click', () => navigate('consultation'));
   document.getElementById('mobileMenuBtn').addEventListener('click', () => {
     document.getElementById('sidebar').classList.toggle('open');
   });
+  document.getElementById('patientMobileMenuBtn').addEventListener('click', () => {
+    document.getElementById('patientSidebar').classList.toggle('open');
+  });
 
-  document.querySelectorAll('.nav-item').forEach((btn) => {
+  document.querySelectorAll('[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => navigate(btn.dataset.view));
+  });
+
+  document.querySelectorAll('[data-pview]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      patientView = btn.dataset.pview;
+      document.getElementById('patientSidebar').classList.remove('open');
+      renderPatientPortal();
+    });
   });
 
   document.getElementById('globalSearchInput').addEventListener('input', (e) => {
