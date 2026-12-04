@@ -547,3 +547,403 @@ test('Edit Patients (re-link Patient Portal), Reschedule/Edit Visits & Delete wi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Medicine adherence persistence (Patient + Doctor) and Allergy conflict detection', async () => {
+  const utils = await import('../public/js/utils.js');
+
+  // 1. Allergy analysis tests (none vs direct vs clinical class conflict)
+  const noAllergy = utils.analyzePatientAllergies('None known', [{ name: 'Amoxicillin + Clavulanate 625mg' }]);
+  assert.equal(noAllergy.hasAllergies, false);
+  assert.equal(noAllergy.conflicts.length, 0);
+
+  const penConflict = utils.analyzePatientAllergies('Penicillin, Dust', [
+    { name: 'Paracetamol 500mg' },
+    { name: 'Amoxicillin + Clavulanate 625mg' },
+  ]);
+  assert.equal(penConflict.hasAllergies, true);
+  assert.equal(penConflict.conflicts.length, 1);
+  assert.equal(penConflict.conflicts[0].index, 1);
+  assert.equal(penConflict.conflicts[0].matchedAllergy, 'Penicillin');
+
+  // 2. Adherence API end-to-end with SQLite persistence
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-adh-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = createDatabase(dbPath);
+
+  try {
+    const docLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'aarav@citycare.demo', password: 'demo1234' },
+    });
+    assert.equal(docLogin.status, 200);
+    const docCookie = extractCookie(docLogin.headers, 'carepulse_session');
+
+    const patLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'rohan@patient.demo', password: 'demo1234' },
+    });
+    assert.equal(patLogin.status, 200);
+    const rohanCookie = extractCookie(patLogin.headers, 'carepulse_patient_session');
+
+    const otherPatLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'ananya@patient.demo', password: 'demo1234' },
+    });
+    assert.equal(otherPatLogin.status, 200);
+    const ananyaCookie = extractCookie(otherPatLogin.headers, 'carepulse_patient_session');
+
+    const dash0 = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: rohanCookie,
+    });
+    assert.equal(dash0.status, 200);
+    const rohanVisit = dash0.json.visits[0];
+    const med1 = rohanVisit.medicines[0];
+    const scheduleDays = utils.buildMedicineSchedule(rohanVisit);
+    const firstDate = scheduleDays[0].dateKey;
+
+    // Validation error for bad date format
+    const badReq = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/patient/visits/${rohanVisit.id}/adherence`,
+      cookie: rohanCookie,
+      body: { medicineId: med1.id, doseDate: 'invalid-date', doseSlot: 'Morning', taken: true },
+    });
+    assert.equal(badReq.status, 400);
+
+    // Another patient cannot update Rohan's adherence
+    const crossPat = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/patient/visits/${rohanVisit.id}/adherence`,
+      cookie: ananyaCookie,
+      body: { medicineId: med1.id, doseDate: firstDate, doseSlot: 'Morning', taken: true },
+    });
+    assert.equal(crossPat.status, 404);
+
+    // Rohan checks off Morning and Night doses
+    const markMorning = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/patient/visits/${rohanVisit.id}/adherence`,
+      cookie: rohanCookie,
+      body: { medicineId: med1.id, doseDate: firstDate, doseSlot: 'Morning', taken: true },
+    });
+    assert.equal(markMorning.status, 200);
+    assert.equal(markMorning.json.taken, true);
+    assert.equal(markMorning.json.adherence.length, 1);
+
+    const markNight = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/patient/visits/${rohanVisit.id}/adherence`,
+      cookie: rohanCookie,
+      body: { medicineId: med1.id, doseDate: firstDate, doseSlot: 'Night', taken: true },
+    });
+    assert.equal(markNight.status, 200);
+    assert.equal(markNight.json.adherence.length, 2);
+
+    // Doctor edits visit notes & keeps existing medicine ID -> adherence is preserved
+    const docEdit = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${rohanVisit.id}`,
+      cookie: docCookie,
+      body: {
+        notes: 'Updated hydration note',
+        medicines: rohanVisit.medicines,
+      },
+    });
+    assert.equal(docEdit.status, 200);
+    assert.equal(docEdit.json.visit.adherence.length, 2);
+
+    // Doctor GET /api/visits sees Rohan's adherence and computeVisitAdherence computes exact counts
+    const docVisits = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/visits',
+      cookie: docCookie,
+    });
+    assert.equal(docVisits.status, 200);
+    const updatedRohanVisit = docVisits.json.visits.find((v) => v.id === rohanVisit.id);
+    assert.equal(updatedRohanVisit.adherence.length, 2);
+    const adhSummary = utils.computeVisitAdherence(updatedRohanVisit);
+    assert.equal(adhSummary.takenCount, 2);
+    assert.ok(adhSummary.totalCount >= 2);
+
+    // Unchecking Night persists taken = false
+    const unmarkNight = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/patient/visits/${rohanVisit.id}/adherence`,
+      cookie: rohanCookie,
+      body: { medicineId: med1.id, doseDate: firstDate, doseSlot: 'Night', taken: false },
+    });
+    assert.equal(unmarkNight.status, 200);
+    assert.equal(unmarkNight.json.taken, false);
+    assert.equal(unmarkNight.json.adherence.length, 1);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Appointment Booking, Reschedule Requests & Today Queue Check-in', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-queue-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = createDatabase(dbPath);
+
+  try {
+    // 1. Register a brand-new clinic & a brand-new patient account
+    const regClinic = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/register',
+      body: {
+        clinicName: 'Queue Care Clinic',
+        doctorName: 'Dr. Kavita',
+        specialization: 'General Medicine',
+        email: 'kavita@queueclinic.test',
+        password: 'password123',
+      },
+    });
+    assert.equal(regClinic.status, 201);
+    const clinicCookie = extractCookie(regClinic.headers, 'carepulse_session');
+    const clinicId = regClinic.json.clinic.id;
+
+    const regPatient = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/register',
+      body: {
+        fullName: 'Arjun Kapoor',
+        email: 'arjun@patient.test',
+        password: 'patientpass123',
+        phone: '+91 97777 66666',
+        age: 31,
+        gender: 'Male',
+      },
+    });
+    assert.equal(regPatient.status, 201);
+    const patCookie = extractCookie(regPatient.headers, 'carepulse_patient_session');
+
+    // 2. Patient sees Queue Care Clinic in availableClinics and books an appointment
+    const patDash0 = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: patCookie,
+    });
+    assert.equal(patDash0.status, 200);
+    assert.ok(patDash0.json.availableClinics.some((c) => c.id === clinicId));
+
+    const slotToday = new Date().toISOString();
+    const bookRes = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/appointments',
+      cookie: patCookie,
+      body: {
+        clinicId,
+        requestedAt: slotToday,
+        reason: 'Sore throat and fever',
+        requestType: 'Booking',
+      },
+    });
+    assert.equal(bookRes.status, 201);
+    assert.equal(bookRes.json.appointment.status, 'Requested');
+    const apptId = bookRes.json.appointment.id;
+
+    // Booking automatically registered Arjun in Queue Care Clinic's patients list
+    const clinicPatients = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patients',
+      cookie: clinicCookie,
+    });
+    assert.equal(clinicPatients.status, 200);
+    assert.equal(clinicPatients.json.patients.length, 1);
+    const arjunPatientId = clinicPatients.json.patients[0].id;
+
+    // 3. Doctor/Staff checks Arjun in -> gets Queue Token #1
+    const checkInRes = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/appointments/${apptId}`,
+      cookie: clinicCookie,
+      body: { status: 'Checked In', clinicNotes: 'Desk check-in done' },
+    });
+    assert.equal(checkInRes.status, 200);
+    assert.equal(checkInRes.json.appointment.status, 'Checked In');
+    assert.equal(checkInRes.json.appointment.queueNumber, 1);
+
+    // 4. Doctor/Staff creates a Walk-in Check-in -> gets Queue Token #2
+    const walkinRes = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/appointments',
+      cookie: clinicCookie,
+      body: {
+        patientId: arjunPatientId,
+        requestedAt: slotToday,
+        requestType: 'Walk-in',
+        status: 'Checked In',
+        reason: 'Follow-up BP check',
+      },
+    });
+    assert.equal(walkinRes.status, 201);
+    assert.equal(walkinRes.json.appointment.queueNumber, 2);
+
+    // 5. Patient sees Checked In + Queue Token #1 in Patient Portal
+    const patDash1 = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: patCookie,
+    });
+    assert.equal(patDash1.status, 200);
+    const patAppt = patDash1.json.appointments.find((a) => a.id === apptId);
+    assert.equal(patAppt.status, 'Checked In');
+    assert.equal(patAppt.queueNumber, 1);
+
+    // 6. Doctor creates a visit with a follow-up appointment, patient requests reschedule, doctor confirms -> syncs visit.nextAppointmentAt
+    const originalNext = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString();
+    const visitRes = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits',
+      cookie: clinicCookie,
+      body: {
+        patientId: arjunPatientId,
+        disease: 'Pharyngitis',
+        nextAppointmentAt: originalNext,
+        nextAppointmentNotes: 'Original follow-up',
+      },
+    });
+    assert.equal(visitRes.status, 201);
+    const visitId = visitRes.json.visit.id;
+
+    const newPreferred = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString();
+    const reschedReq = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/appointments',
+      cookie: patCookie,
+      body: {
+        clinicId,
+        visitId,
+        requestedAt: newPreferred,
+        reason: 'Work travel on original date',
+        requestType: 'Reschedule',
+      },
+    });
+    assert.equal(reschedReq.status, 201);
+    assert.equal(reschedReq.json.appointment.requestType, 'Reschedule');
+    const reschedId = reschedReq.json.appointment.id;
+
+    const confirmResched = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/appointments/${reschedId}`,
+      cookie: clinicCookie,
+      body: { status: 'Confirmed', clinicNotes: 'Approved for new slot' },
+    });
+    assert.equal(confirmResched.status, 200);
+    assert.equal(confirmResched.json.appointment.status, 'Confirmed');
+
+    // Visit's nextAppointmentAt is now updated to newPreferred in Patient Dashboard!
+    const patDash2 = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: patCookie,
+    });
+    assert.equal(patDash2.status, 200);
+    assert.equal(patDash2.json.upcomingAppointments[0].appointmentAt, newPreferred);
+    assert.equal(patDash2.json.upcomingAppointments[0].notes, 'Approved for new slot');
+
+    // 7. Patient can cancel a booking request, and another patient cannot cancel Arjun's
+    const extraBook = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/appointments',
+      cookie: patCookie,
+      body: {
+        clinicId,
+        requestedAt: newPreferred,
+        reason: 'Extra check',
+        requestType: 'Booking',
+      },
+    });
+    assert.equal(extraBook.status, 201);
+    const extraId = extraBook.json.appointment.id;
+
+    const rohanLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'rohan@patient.demo', password: 'demo1234' },
+    });
+    const rohanCookie = extractCookie(rohanLogin.headers, 'carepulse_patient_session');
+
+    const forbiddenCancel = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/patient/appointments/${extraId}/cancel`,
+      cookie: rohanCookie,
+    });
+    assert.equal(forbiddenCancel.status, 404);
+
+    const cancelOk = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/patient/appointments/${extraId}/cancel`,
+      cookie: patCookie,
+    });
+    assert.equal(cancelOk.status, 200);
+    assert.equal(cancelOk.json.appointment.status, 'Cancelled');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

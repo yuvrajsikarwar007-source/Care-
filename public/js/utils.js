@@ -143,6 +143,8 @@ export function buildMedicineSchedule(visit) {
       }
       for (const s of slots) {
         byDate.get(dateKey).items.push({
+          medicineId: med.id || med.name,
+          dateKey,
           slot: s.slot,
           time: s.time,
           medicineName: med.name,
@@ -164,6 +166,112 @@ export function buildMedicineSchedule(visit) {
       ...day,
       items: day.items.sort((a, b) => (slotOrder[a.slot] || 9) - (slotOrder[b.slot] || 9)),
     }));
+}
+
+export function adherenceDoseKey(medicineId, doseDate, doseSlot) {
+  return `${medicineId}::${doseDate}::${doseSlot}`;
+}
+
+export function computeVisitAdherence(visit) {
+  const days = buildMedicineSchedule(visit);
+  const takenSet = new Set(
+    (visit?.adherence || []).map((a) => adherenceDoseKey(a.medicineId, a.doseDate, a.doseSlot))
+  );
+
+  let totalCount = 0;
+  let takenCount = 0;
+  for (const day of days) {
+    for (const item of day.items) {
+      totalCount += 1;
+      if (takenSet.has(adherenceDoseKey(item.medicineId, item.dateKey, item.slot))) {
+        takenCount += 1;
+      }
+    }
+  }
+
+  return {
+    takenCount,
+    totalCount,
+    percent: totalCount > 0 ? Math.round((takenCount / totalCount) * 100) : 0,
+    takenSet,
+  };
+}
+
+const ALLERGY_DRUG_GROUPS = [
+  ['penicillin', 'amoxicillin', 'ampicillin', 'augmentin', 'amoxyclav', 'piperacillin', 'cloxacillin', 'flucloxacillin'],
+  ['sulfa', 'sulfonamide', 'sulfamethoxazole', 'cotrimoxazole', 'bactrim', 'septran', 'sulfasalazine', 'dapsone'],
+  ['aspirin', 'nsaid', 'ibuprofen', 'diclofenac', 'naproxen', 'aceclofenac', 'ketorolac', 'piroxicam', 'indomethacin', 'mefenamic'],
+  ['cephalosporin', 'cefixime', 'ceftriaxone', 'cefuroxime', 'cephalexin', 'cefpodoxime', 'cefazolin'],
+  ['macrolide', 'azithromycin', 'erythromycin', 'clarithromycin'],
+  ['fluoroquinolone', 'quinolone', 'ciprofloxacin', 'levofloxacin', 'ofloxacin', 'moxifloxacin', 'norfloxacin'],
+  ['paracetamol', 'acetaminophen', 'dolo', 'crocin', 'calpol'],
+  ['tetracycline', 'doxycycline', 'minocycline'],
+];
+
+const ALLERGY_STOPWORDS = new Set(['drug', 'drugs', 'allergy', 'allergies', 'medicine', 'medications', 'tablet', 'tablets', 'syrup', 'known']);
+
+export function analyzePatientAllergies(allergiesStr, medicines = []) {
+  const raw = String(allergiesStr || '').trim();
+  if (!raw || /^(none|none known|no|no known|no known allergies|nil|na|n\/a|-|—)$/i.test(raw)) {
+    return {
+      hasAllergies: false,
+      rawAllergies: raw || 'None known',
+      allergyTerms: [],
+      conflicts: [],
+      conflictMap: new Map(),
+    };
+  }
+
+  const allergyTerms = raw
+    .split(/[,;/+]+|\band\b/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  const conflicts = [];
+  const conflictMap = new Map();
+
+  medicines.forEach((med, index) => {
+    const medName = String(med?.name || '').trim();
+    const medLower = medName.toLowerCase();
+    if (!medLower) return;
+
+    const matchedTerms = [];
+    for (const term of allergyTerms) {
+      const termLower = term.toLowerCase();
+      const tokens = termLower
+        .split(/\s+/)
+        .map((t) => t.replace(/[^a-z0-9]/g, ''))
+        .filter((t) => t.length >= 3 && !ALLERGY_STOPWORDS.has(t));
+
+      const directMatch =
+        medLower.includes(termLower) || tokens.some((tok) => medLower.includes(tok));
+
+      const classMatch = ALLERGY_DRUG_GROUPS.some((group) => {
+        const allergyInGroup = group.some(
+          (kw) => termLower.includes(kw) || tokens.some((tok) => tok.includes(kw) || kw.includes(tok))
+        );
+        if (!allergyInGroup) return false;
+        return group.some((kw) => medLower.includes(kw));
+      });
+
+      if (directMatch || classMatch) {
+        matchedTerms.push(term);
+        conflicts.push({ index, medicineName: medName, matchedAllergy: term });
+      }
+    }
+
+    if (matchedTerms.length > 0) {
+      conflictMap.set(index, matchedTerms);
+    }
+  });
+
+  return {
+    hasAllergies: allergyTerms.length > 0,
+    rawAllergies: raw,
+    allergyTerms,
+    conflicts,
+    conflictMap,
+  };
 }
 
 export function buildPatientWhatsappSummary(clinic, patient, visit) {

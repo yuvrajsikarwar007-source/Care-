@@ -5,6 +5,7 @@ let state = {
   clinic: null,
   patients: [],
   visits: [],
+  appointments: [],
   teamMembers: [],
   patientAccount: null,
   patientDashboard: null,
@@ -62,6 +63,10 @@ export function getClinicVisits() {
   return state.visits;
 }
 
+export function getClinicAppointments() {
+  return state.appointments;
+}
+
 export function getTeamMembers() {
   return state.teamMembers;
 }
@@ -83,10 +88,11 @@ export function getPatientVisits(patientId) {
 }
 
 async function loadDoctorWorkspaceData() {
-  const [patientsRes, visitsRes, teamRes] = await Promise.all([
+  const [patientsRes, visitsRes, teamRes, apptsRes] = await Promise.all([
     apiRequest('/api/patients'),
     apiRequest('/api/visits'),
     apiRequest('/api/clinic/team'),
+    apiRequest('/api/appointments'),
   ]);
 
   state = {
@@ -95,6 +101,7 @@ async function loadDoctorWorkspaceData() {
     mode: 'doctor',
     patients: patientsRes.patients || [],
     visits: visitsRes.visits || [],
+    appointments: apptsRes.appointments || [],
     teamMembers: teamRes.members || [],
     patientAccount: null,
     patientDashboard: null,
@@ -112,6 +119,7 @@ async function loadPatientDashboardData() {
     clinic: null,
     patients: [],
     visits: [],
+    appointments: [],
     teamMembers: [],
     patientAccount: dash.patientAccount,
     patientDashboard: dash,
@@ -145,6 +153,7 @@ export async function bootstrapSession() {
       clinic: null,
       patients: [],
       visits: [],
+      appointments: [],
       teamMembers: [],
       patientAccount: null,
       patientDashboard: null,
@@ -184,6 +193,7 @@ export async function logout() {
       clinic: null,
       patients: [],
       visits: [],
+      appointments: [],
       teamMembers: [],
       patientAccount: null,
       patientDashboard: null,
@@ -223,6 +233,7 @@ export async function patientLogout() {
       clinic: null,
       patients: [],
       visits: [],
+      appointments: [],
       teamMembers: [],
       patientAccount: null,
       patientDashboard: null,
@@ -235,6 +246,92 @@ export async function refreshPatientDashboard() {
   if (state.mode === 'patient') {
     await loadPatientDashboardData();
   }
+}
+
+export async function togglePatientMedicineAdherence(visitId, payload) {
+  const updated = await apiRequest(
+    `/api/patient/visits/${encodeURIComponent(visitId)}/adherence`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        visits: (state.patientDashboard.visits || []).map((v) =>
+          v.id === visitId ? { ...v, adherence: updated.adherence || [] } : v
+        ),
+      },
+    };
+    notify();
+  }
+  return updated;
+}
+
+export async function requestPatientAppointment(payload) {
+  const data = await apiRequest('/api/patient/appointments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  await loadPatientDashboardData();
+  return data.appointment;
+}
+
+export async function cancelPatientAppointment(appointmentId) {
+  const data = await apiRequest(
+    `/api/patient/appointments/${encodeURIComponent(appointmentId)}/cancel`,
+    { method: 'POST' }
+  );
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        appointments: (state.patientDashboard.appointments || []).map((a) =>
+          a.id === appointmentId ? data.appointment : a
+        ),
+      },
+    };
+    notify();
+  }
+  return data.appointment;
+}
+
+export async function createClinicAppointment(payload) {
+  const data = await apiRequest('/api/appointments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  state = {
+    ...state,
+    appointments: [data.appointment, ...state.appointments],
+  };
+  notify();
+  return data.appointment;
+}
+
+export async function updateClinicAppointment(appointmentId, payload) {
+  const data = await apiRequest(`/api/appointments/${encodeURIComponent(appointmentId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  await loadDoctorWorkspaceData();
+  return data.appointment;
+}
+
+export async function deleteClinicAppointment(appointmentId) {
+  await apiRequest(`/api/appointments/${encodeURIComponent(appointmentId)}`, {
+    method: 'DELETE',
+  });
+  state = {
+    ...state,
+    appointments: state.appointments.filter((a) => a.id !== appointmentId),
+  };
+  notify();
 }
 
 export async function updateActiveClinic(updates) {
@@ -360,4 +457,66 @@ export async function toggleVisitTestStatus(visitId, testId) {
   };
   notify();
   return updated;
+}
+
+export async function requestPatientAppointment(payload) {
+  const data = await apiRequest('/api/patient/appointments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  await loadPatientDashboardData();
+  return data.appointment;
+}
+
+export async function cancelPatientAppointment(appointmentId) {
+  const data = await apiRequest(
+    `/api/patient/appointments/${encodeURIComponent(appointmentId)}/cancel`,
+    { method: 'POST' }
+  );
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        appointments: (state.patientDashboard.appointments || []).map((a) =>
+          a.id === appointmentId ? data.appointment : a
+        ),
+      },
+    };
+    notify();
+  }
+  return data.appointment;
+}
+
+export async function createClinicAppointment(payload) {
+  const data = await apiRequest('/api/appointments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  state = {
+    ...state,
+    appointments: [data.appointment, ...state.appointments],
+  };
+  notify();
+  return data.appointment;
+}
+
+export async function updateClinicAppointment(appointmentId, payload) {
+  const data = await apiRequest(`/api/appointments/${encodeURIComponent(appointmentId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  await loadDoctorWorkspaceData();
+  return data.appointment;
+}
+
+export async function deleteClinicAppointment(appointmentId) {
+  await apiRequest(`/api/appointments/${encodeURIComponent(appointmentId)}`, {
+    method: 'DELETE',
+  });
+  state = {
+    ...state,
+    appointments: state.appointments.filter((a) => a.id !== appointmentId),
+  };
+  notify();
 }

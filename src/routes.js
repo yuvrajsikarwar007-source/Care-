@@ -110,6 +110,213 @@ function insertVisitMedicines(db, clinicId, visitId, medicines) {
   }
 }
 
+function syncVisitMedicines(db, clinicId, visitId, medicines) {
+  const existingRows = db
+    .prepare('SELECT id FROM visit_medicines WHERE visit_id = ? AND clinic_id = ?')
+    .all(visitId, clinicId);
+  const existingIds = new Set(existingRows.map((r) => r.id));
+  const keptIds = new Set();
+
+  const updateStmt = db.prepare(`
+    UPDATE visit_medicines
+    SET medicine_name = ?, dosage = ?, frequency = ?, how_to_take = ?, duration = ?, notes = ?
+    WHERE id = ? AND visit_id = ? AND clinic_id = ?
+  `);
+  const insertStmt = db.prepare(`
+    INSERT INTO visit_medicines (id, clinic_id, visit_id, medicine_name, dosage, frequency, how_to_take, duration, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  for (const m of medicines) {
+    const medName = String(m?.name || '').trim();
+    if (!medName) continue;
+    const dosage = String(m.dosage || '1 Dose').trim();
+    const frequency = String(m.frequency || '').trim();
+    const howToTake = String(m.howToTake || '').trim();
+    const duration = String(m.duration || '').trim();
+    const notes = String(m.notes || '').trim();
+    const candidateId = m?.id ? String(m.id) : '';
+
+    if (candidateId && existingIds.has(candidateId) && !keptIds.has(candidateId)) {
+      updateStmt.run(medName, dosage, frequency, howToTake, duration, notes, candidateId, visitId, clinicId);
+      keptIds.add(candidateId);
+    } else {
+      insertStmt.run(uid('med'), clinicId, visitId, medName, dosage, frequency, howToTake, duration, notes);
+    }
+  }
+
+  const deleteStmt = db.prepare('DELETE FROM visit_medicines WHERE id = ? AND visit_id = ? AND clinic_id = ?');
+  for (const oldId of existingIds) {
+    if (!keptIds.has(oldId)) {
+      deleteStmt.run(oldId, visitId, clinicId);
+    }
+  }
+}
+
+function getVisitAdherenceRows(db, visitId, clinicId) {
+  return db
+    .prepare(`
+      SELECT id, medicine_id, dose_date, dose_slot, taken_at
+      FROM medicine_adherence
+      WHERE visit_id = ? AND clinic_id = ? AND taken = 1
+      ORDER BY dose_date DESC, taken_at DESC
+    `)
+    .all(visitId, clinicId)
+    .map((a) => ({
+      id: a.id,
+      medicineId: a.medicine_id,
+      doseDate: a.dose_date,
+      doseSlot: a.dose_slot,
+      taken: true,
+      takenAt: a.taken_at,
+    }));
+}
+
+const APPOINTMENT_STATUSES = new Set([
+  'Requested',
+  'Confirmed',
+  'Checked In',
+  'In Consultation',
+  'Completed',
+  'Cancelled',
+]);
+
+function nextDailyQueueNumber(db, clinicId, isoTimestamp) {
+  const dayKey = String(isoTimestamp || new Date().toISOString()).slice(0, 10);
+  const row = db
+    .prepare(
+      'SELECT COALESCE(MAX(queue_number), 0) AS max_q FROM appointments WHERE clinic_id = ? AND substr(requested_at, 1, 10) = ?'
+    )
+    .get(clinicId, dayKey);
+  return (row?.max_q || 0) + 1;
+}
+
+function hydrateAppointments(db, rows) {
+  if (rows.length === 0) return [];
+  const getClinic = db.prepare(
+    'SELECT id, name, type, doctor_name, specialization, phone, address FROM clinics WHERE id = ?'
+  );
+  const getPatient = db.prepare(
+    'SELECT id, full_name, age, gender, phone, email, blood_group, allergies FROM patients WHERE id = ?'
+  );
+  const getDoctor = db.prepare('SELECT id, name, specialization FROM users WHERE id = ?');
+  const getVisit = db.prepare('SELECT id, disease, next_appointment_at FROM visits WHERE id = ?');
+
+  return rows.map((r) => {
+    const clinicRow = getClinic.get(r.clinic_id);
+    const patRow = r.patient_id ? getPatient.get(r.patient_id) : null;
+    const docRow = r.doctor_user_id ? getDoctor.get(r.doctor_user_id) : null;
+    const visitRow = r.visit_id ? getVisit.get(r.visit_id) : null;
+
+    return {
+      id: r.id,
+      clinicId: r.clinic_id,
+      patientId: r.patient_id || null,
+      patientAccountId: r.patient_account_id || null,
+      visitId: r.visit_id || null,
+      doctorUserId: r.doctor_user_id || null,
+      requestType: r.request_type,
+      requestedAt: r.requested_at,
+      reason: r.reason || '',
+      status: r.status,
+      queueNumber: r.queue_number ?? null,
+      clinicNotes: r.clinic_notes || '',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      patient: patRow
+        ? {
+            id: patRow.id,
+            fullName: patRow.full_name,
+            age: patRow.age,
+            gender: patRow.gender,
+            phone: patRow.phone,
+            email: patRow.email || '',
+            bloodGroup: patRow.blood_group,
+            allergies: patRow.allergies,
+          }
+        : null,
+      clinic: clinicRow
+        ? {
+            id: clinicRow.id,
+            name: clinicRow.name,
+            type: clinicRow.type,
+            doctorName: docRow?.name || clinicRow.doctor_name,
+            specialization: docRow?.specialization || clinicRow.specialization,
+            phone: clinicRow.phone,
+            address: clinicRow.address,
+          }
+        : null,
+      visit: visitRow
+        ? {
+            id: visitRow.id,
+            disease: visitRow.disease,
+            nextAppointmentAt: visitRow.next_appointment_at || '',
+          }
+        : null,
+    };
+  });
+}
+
+function listAvailableClinics(db) {
+  return db
+    .prepare('SELECT id, name, type, doctor_name, specialization, phone, address FROM clinics ORDER BY name ASC')
+    .all()
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      type: c.type,
+      doctorName: c.doctor_name,
+      specialization: c.specialization,
+      phone: c.phone,
+      address: c.address,
+    }));
+}
+
+function getPatientAppointments(db, patientAccountId, linkedPatients) {
+  if (linkedPatients.length === 0) {
+    const rows = db
+      .prepare('SELECT * FROM appointments WHERE patient_account_id = ? ORDER BY requested_at DESC')
+      .all(patientAccountId);
+    return hydrateAppointments(db, rows);
+  }
+  const placeholders = linkedPatients.map(() => '?').join(',');
+  const patientIds = linkedPatients.map((p) => p.id);
+  const rows = db
+    .prepare(
+      `SELECT * FROM appointments WHERE patient_account_id = ? OR patient_id IN (${placeholders}) ORDER BY requested_at DESC`
+    )
+    .all(patientAccountId, ...patientIds);
+  return hydrateAppointments(db, rows);
+}
+
+function findOrCreateClinicPatientForAccount(db, clinicId, acc) {
+  linkPatientRecordsToAccount(db, acc);
+  const existing = db
+    .prepare('SELECT * FROM patients WHERE clinic_id = ? AND patient_account_id = ? LIMIT 1')
+    .get(clinicId, acc.id);
+  if (existing) return existing;
+
+  const id = uid('pat');
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO patients (id, clinic_id, full_name, age, gender, phone, email, blood_group, allergies, patient_account_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    clinicId,
+    acc.fullName,
+    Number(acc.age) || 0,
+    ['Male', 'Female', 'Other'].includes(acc.gender) ? acc.gender : 'Other',
+    acc.phone,
+    String(acc.email || '').toLowerCase(),
+    acc.bloodGroup || 'Unknown',
+    'None known',
+    acc.id,
+    now
+  );
+  return db.prepare('SELECT * FROM patients WHERE id = ?').get(id);
+}
+
 function mapPatient(row) {
   return {
     id: row.id,
@@ -203,6 +410,7 @@ function hydrateVisits(db, clinicId, visitRows, uploadBasePath = '/api/uploads')
         duration: m.duration,
         notes: m.notes,
       })),
+      adherence: getVisitAdherenceRows(db, row.id, rowClinicId),
     };
   });
 }
@@ -329,19 +537,27 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
         return sendJson(res, 200, { patientAccount: acc });
       }
 
+      if (pathname === '/api/patient/clinics' && method === 'GET') {
+        return sendJson(res, 200, { clinics: listAvailableClinics(db) });
+      }
+
       if (pathname === '/api/patient/dashboard' && method === 'GET') {
         linkPatientRecordsToAccount(db, acc);
         const linkedPatients = db
           .prepare('SELECT * FROM patients WHERE patient_account_id = ?')
           .all(acc.id);
+        const availableClinics = listAvailableClinics(db);
+        const appointments = getPatientAppointments(db, acc.id, linkedPatients);
 
         if (linkedPatients.length === 0) {
           return sendJson(res, 200, {
             patientAccount: acc,
-            linkedClinics: [],
+            linkedRecords: [],
             visits: [],
             doctorsMet: [],
             upcomingAppointments: [],
+            appointments,
+            availableClinics,
           });
         }
 
@@ -375,6 +591,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           .filter((v) => v.nextAppointmentAt)
           .map((v) => ({
             visitId: v.id,
+            clinicId: v.clinicId,
             appointmentAt: v.nextAppointmentAt,
             notes: v.nextAppointmentNotes,
             disease: v.disease,
@@ -388,6 +605,166 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           visits,
           doctorsMet: Array.from(doctorMap.values()),
           upcomingAppointments,
+          appointments,
+          availableClinics,
+        });
+      }
+
+      if (pathname === '/api/patient/appointments' && method === 'POST') {
+        const body = await readJsonBody(req);
+        let clinicId = String(body.clinicId || '').trim();
+        const requestedAtRaw = String(body.requestedAt || '').trim();
+        const reason = String(body.reason || '').trim();
+        const requestType = body.requestType === 'Reschedule' ? 'Reschedule' : 'Booking';
+        const visitId = body.visitId ? String(body.visitId).trim() : null;
+
+        if (!requestedAtRaw || Number.isNaN(new Date(requestedAtRaw).getTime())) {
+          return sendJson(res, 400, { error: 'Valid preferred appointment date & time is required.' });
+        }
+        const requestedAt = new Date(requestedAtRaw).toISOString();
+
+        if (visitId) {
+          const visitRow = db
+            .prepare(`
+              SELECT v.id, v.clinic_id
+              FROM visits v
+              JOIN patients p ON p.id = v.patient_id
+              WHERE v.id = ? AND p.patient_account_id = ?
+              LIMIT 1
+            `)
+            .get(visitId, acc.id);
+          if (!visitRow) {
+            return sendJson(res, 404, { error: 'Related visit not found for your patient account.' });
+          }
+          if (!clinicId) clinicId = visitRow.clinic_id;
+        }
+
+        if (!clinicId) {
+          return sendJson(res, 400, { error: 'Clinic selection is required.' });
+        }
+        const clinicRow = db.prepare('SELECT id FROM clinics WHERE id = ?').get(clinicId);
+        if (!clinicRow) {
+          return sendJson(res, 404, { error: 'Selected clinic not found.' });
+        }
+
+        const patientRow = findOrCreateClinicPatientForAccount(db, clinicId, acc);
+        const apptId = uid('appt');
+        const now = new Date().toISOString();
+
+        db.prepare(`
+          INSERT INTO appointments (
+            id, clinic_id, patient_id, patient_account_id, visit_id, doctor_user_id,
+            request_type, requested_at, reason, status, queue_number, clinic_notes, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, 'Requested', NULL, '', ?, ?)
+        `).run(apptId, clinicId, patientRow.id, acc.id, visitId, requestType, requestedAt, reason, now, now);
+
+        const created = db.prepare('SELECT * FROM appointments WHERE id = ?').get(apptId);
+        const [appointment] = hydrateAppointments(db, [created]);
+        return sendJson(res, 201, { appointment });
+      }
+
+      const patApptCancelMatch = pathname.match(/^\/api\/patient\/appointments\/([^/]+)\/cancel$/);
+      if (patApptCancelMatch && method === 'POST') {
+        const apptId = decodeURIComponent(patApptCancelMatch[1]);
+        const row = db
+          .prepare(`
+            SELECT a.*
+            FROM appointments a
+            LEFT JOIN patients p ON p.id = a.patient_id
+            WHERE a.id = ? AND (a.patient_account_id = ? OR p.patient_account_id = ?)
+            LIMIT 1
+          `)
+          .get(apptId, acc.id, acc.id);
+
+        if (!row) {
+          return sendJson(res, 404, { error: 'Appointment request not found.' });
+        }
+        if (row.status === 'Completed' || row.status === 'Cancelled') {
+          return sendJson(res, 400, { error: `Cannot cancel an appointment that is already ${row.status}.` });
+        }
+
+        const now = new Date().toISOString();
+        db.prepare("UPDATE appointments SET status = 'Cancelled', updated_at = ? WHERE id = ?").run(now, apptId);
+        const updated = db.prepare('SELECT * FROM appointments WHERE id = ?').get(apptId);
+        const [appointment] = hydrateAppointments(db, [updated]);
+        return sendJson(res, 200, { appointment });
+      }
+
+      const patAdherenceMatch = pathname.match(/^\/api\/patient\/visits\/([^/]+)\/adherence$/);
+      if (patAdherenceMatch && method === 'POST') {
+        const visitId = decodeURIComponent(patAdherenceMatch[1]);
+        const visitRow = db
+          .prepare(`
+            SELECT v.id, v.clinic_id
+            FROM visits v
+            JOIN patients p ON p.id = v.patient_id
+            WHERE v.id = ? AND p.patient_account_id = ?
+            LIMIT 1
+          `)
+          .get(visitId, acc.id);
+
+        if (!visitRow) {
+          return sendJson(res, 404, { error: 'Visit not found for your patient account.' });
+        }
+
+        const body = await readJsonBody(req);
+        const medicineId = String(body.medicineId || '').trim();
+        const doseDate = String(body.doseDate || '').trim();
+        const doseSlot = String(body.doseSlot || '').trim();
+
+        if (!medicineId || !/^\d{4}-\d{2}-\d{2}$/.test(doseDate) || !doseSlot) {
+          return sendJson(res, 400, {
+            error: 'medicineId, doseDate (YYYY-MM-DD), and doseSlot are required.',
+          });
+        }
+
+        const medRow = db
+          .prepare('SELECT id FROM visit_medicines WHERE id = ? AND visit_id = ? AND clinic_id = ?')
+          .get(medicineId, visitId, visitRow.clinic_id);
+        if (!medRow) {
+          return sendJson(res, 404, { error: 'Prescribed medicine not found on this visit.' });
+        }
+
+        const existing = db
+          .prepare(
+            'SELECT id, taken FROM medicine_adherence WHERE visit_id = ? AND medicine_id = ? AND dose_date = ? AND dose_slot = ?'
+          )
+          .get(visitId, medicineId, doseDate, doseSlot);
+
+        const nextTaken =
+          typeof body.taken === 'boolean' ? body.taken : !(existing && existing.taken === 1);
+        const takenAt = new Date().toISOString();
+
+        db.prepare(`
+          INSERT INTO medicine_adherence (
+            id, clinic_id, visit_id, medicine_id, dose_date, dose_slot, taken, taken_at, updated_by_account_id
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(visit_id, medicine_id, dose_date, dose_slot) DO UPDATE SET
+            taken = excluded.taken,
+            taken_at = excluded.taken_at,
+            updated_by_account_id = excluded.updated_by_account_id
+        `).run(
+          uid('adh'),
+          visitRow.clinic_id,
+          visitId,
+          medicineId,
+          doseDate,
+          doseSlot,
+          nextTaken ? 1 : 0,
+          takenAt,
+          acc.id
+        );
+
+        return sendJson(res, 200, {
+          visitId,
+          medicineId,
+          doseDate,
+          doseSlot,
+          taken: nextTaken,
+          takenAt,
+          adherence: getVisitAdherenceRows(db, visitId, visitRow.clinic_id),
         });
       }
 
@@ -881,8 +1258,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
         }
 
         if (Array.isArray(body.medicines)) {
-          db.prepare('DELETE FROM visit_medicines WHERE visit_id = ? AND clinic_id = ?').run(visitId, clinicId);
-          insertVisitMedicines(db, clinicId, visitId, body.medicines);
+          syncVisitMedicines(db, clinicId, visitId, body.medicines);
         }
 
         db.exec('COMMIT');
@@ -909,6 +1285,173 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const nextStatus = row.status === 'Completed' ? 'Ordered' : 'Completed';
       db.prepare('UPDATE visit_tests SET status = ? WHERE id = ? AND clinic_id = ?').run(nextStatus, testId, clinicId);
       return sendJson(res, 200, { id: testId, status: nextStatus });
+    }
+
+    if (pathname === '/api/appointments' && method === 'GET') {
+      const rows = db
+        .prepare(`
+          SELECT * FROM appointments
+          WHERE clinic_id = ?
+          ORDER BY
+            CASE status
+              WHEN 'In Consultation' THEN 1
+              WHEN 'Checked In' THEN 2
+              WHEN 'Requested' THEN 3
+              WHEN 'Confirmed' THEN 4
+              WHEN 'Completed' THEN 5
+              ELSE 6
+            END,
+            COALESCE(queue_number, 999999) ASC,
+            requested_at ASC
+        `)
+        .all(clinicId);
+      return sendJson(res, 200, { appointments: hydrateAppointments(db, rows) });
+    }
+
+    if (pathname === '/api/appointments' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const patientId = String(body.patientId || '').trim();
+      if (!patientId) {
+        return sendJson(res, 400, { error: 'Patient is required.' });
+      }
+      const patientRow = db
+        .prepare('SELECT id, patient_account_id FROM patients WHERE id = ? AND clinic_id = ?')
+        .get(patientId, clinicId);
+      if (!patientRow) {
+        return sendJson(res, 404, { error: 'Patient not found in your clinic workspace.' });
+      }
+
+      const rawDate = String(body.requestedAt || new Date().toISOString()).trim();
+      if (Number.isNaN(new Date(rawDate).getTime())) {
+        return sendJson(res, 400, { error: 'Invalid appointment date & time.' });
+      }
+      const requestedAt = new Date(rawDate).toISOString();
+      const status = APPOINTMENT_STATUSES.has(body.status) ? body.status : 'Confirmed';
+      const requestType = ['Booking', 'Reschedule', 'Walk-in', 'Confirmed'].includes(body.requestType)
+        ? body.requestType
+        : status === 'Checked In'
+        ? 'Walk-in'
+        : 'Confirmed';
+      const reason = String(body.reason || '').trim();
+      const clinicNotes = String(body.clinicNotes || '').trim();
+      const queueNumber = status === 'Checked In' ? nextDailyQueueNumber(db, clinicId, requestedAt) : null;
+      const apptId = uid('appt');
+      const now = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO appointments (
+          id, clinic_id, patient_id, patient_account_id, visit_id, doctor_user_id,
+          request_type, requested_at, reason, status, queue_number, clinic_notes, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        apptId,
+        clinicId,
+        patientRow.id,
+        patientRow.patient_account_id || null,
+        ctx.user.id,
+        requestType,
+        requestedAt,
+        reason,
+        status,
+        queueNumber,
+        clinicNotes,
+        now,
+        now
+      );
+
+      const created = db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(apptId, clinicId);
+      const [appointment] = hydrateAppointments(db, [created]);
+      return sendJson(res, 201, { appointment });
+    }
+
+    const apptMatch = pathname.match(/^\/api\/appointments\/([^/]+)$/);
+    if (apptMatch && (method === 'PATCH' || method === 'DELETE')) {
+      const apptId = decodeURIComponent(apptMatch[1]);
+      const existing = db
+        .prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?')
+        .get(apptId, clinicId);
+      if (!existing) {
+        return sendJson(res, 404, { error: 'Appointment not found in your clinic workspace.' });
+      }
+
+      if (method === 'DELETE') {
+        db.prepare('DELETE FROM appointments WHERE id = ? AND clinic_id = ?').run(apptId, clinicId);
+        return sendJson(res, 200, { ok: true, id: apptId });
+      }
+
+      const body = await readJsonBody(req);
+      const nextStatus =
+        body.status !== undefined
+          ? APPOINTMENT_STATUSES.has(body.status)
+            ? body.status
+            : existing.status
+          : existing.status;
+
+      let nextRequestedAt = existing.requested_at;
+      if (body.requestedAt !== undefined) {
+        const raw = String(body.requestedAt || '').trim();
+        if (!raw || Number.isNaN(new Date(raw).getTime())) {
+          return sendJson(res, 400, { error: 'Invalid appointment date & time.' });
+        }
+        nextRequestedAt = new Date(raw).toISOString();
+      }
+
+      const nextReason = body.reason !== undefined ? String(body.reason || '').trim() : existing.reason;
+      const nextClinicNotes =
+        body.clinicNotes !== undefined ? String(body.clinicNotes || '').trim() : existing.clinic_notes;
+      const nextDoctorUserId =
+        body.doctorUserId !== undefined ? body.doctorUserId || null : existing.doctor_user_id || ctx.user.id;
+
+      let nextQueueNumber = existing.queue_number;
+      if (nextStatus === 'Checked In' && !nextQueueNumber) {
+        nextQueueNumber = nextDailyQueueNumber(db, clinicId, nextRequestedAt);
+      }
+
+      const now = new Date().toISOString();
+      db.exec('BEGIN');
+      try {
+        db.prepare(`
+          UPDATE appointments
+          SET status = ?, requested_at = ?, reason = ?, clinic_notes = ?,
+              doctor_user_id = ?, queue_number = ?, updated_at = ?
+          WHERE id = ? AND clinic_id = ?
+        `).run(
+          nextStatus,
+          nextRequestedAt,
+          nextReason,
+          nextClinicNotes,
+          nextDoctorUserId,
+          nextQueueNumber,
+          now,
+          apptId,
+          clinicId
+        );
+
+        // If confirming a patient's reschedule request linked to a visit, sync the visit's next_appointment_at
+        if (nextStatus === 'Confirmed' && existing.visit_id) {
+          if (nextClinicNotes) {
+            db.prepare(
+              'UPDATE visits SET next_appointment_at = ?, next_appointment_notes = ? WHERE id = ? AND clinic_id = ?'
+            ).run(nextRequestedAt, nextClinicNotes, existing.visit_id, clinicId);
+          } else {
+            db.prepare('UPDATE visits SET next_appointment_at = ? WHERE id = ? AND clinic_id = ?').run(
+              nextRequestedAt,
+              existing.visit_id,
+              clinicId
+            );
+          }
+        }
+
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const updated = db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(apptId, clinicId);
+      const [appointment] = hydrateAppointments(db, [updated]);
+      return sendJson(res, 200, { appointment });
     }
 
     if (pathname === '/api/uploads' && method === 'POST') {

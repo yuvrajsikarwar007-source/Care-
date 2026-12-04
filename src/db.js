@@ -153,6 +153,36 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       duration TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT ''
     );
+
+    CREATE TABLE IF NOT EXISTS medicine_adherence (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      visit_id TEXT NOT NULL REFERENCES visits(id) ON DELETE CASCADE,
+      medicine_id TEXT NOT NULL REFERENCES visit_medicines(id) ON DELETE CASCADE,
+      dose_date TEXT NOT NULL,
+      dose_slot TEXT NOT NULL,
+      taken INTEGER NOT NULL DEFAULT 1,
+      taken_at TEXT NOT NULL,
+      updated_by_account_id TEXT,
+      UNIQUE(visit_id, medicine_id, dose_date, dose_slot)
+    );
+
+    CREATE TABLE IF NOT EXISTS appointments (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      patient_id TEXT REFERENCES patients(id) ON DELETE SET NULL,
+      patient_account_id TEXT REFERENCES patient_accounts(id) ON DELETE SET NULL,
+      visit_id TEXT REFERENCES visits(id) ON DELETE SET NULL,
+      doctor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      request_type TEXT NOT NULL DEFAULT 'Booking',
+      requested_at TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Requested',
+      queue_number INTEGER,
+      clinic_notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Safe migrations for existing carepulse.db files
@@ -421,6 +451,57 @@ function seedPatientDemoData(db) {
     SET next_appointment_at = ?, next_appointment_notes = ?
     WHERE id = 'vis_3' AND (next_appointment_at IS NULL OR next_appointment_at = '')
   `).run(futureDays(14, 9, 45), 'Check symptom relief & LFT report');
+
+  const apptCount = db.prepare('SELECT COUNT(*) AS cnt FROM appointments').get();
+  if (!apptCount || apptCount.cnt === 0) {
+    const hasCityCare = db.prepare("SELECT id FROM clinics WHERE id = 'clinic_citycare'").get();
+    const hasAnanya = db.prepare("SELECT id FROM patients WHERE id = 'pat_ananya'").get();
+    const hasRohan = db.prepare("SELECT id FROM patients WHERE id = 'pat_rohan'").get();
+    if (hasCityCare && hasAnanya && hasRohan) {
+      const nowIso = new Date().toISOString();
+      const todaySlot = futureDays(0, 10, 0);
+      const tomorrowSlot = futureDays(1, 11, 30);
+      const insertAppt = db.prepare(`
+        INSERT INTO appointments (
+          id, clinic_id, patient_id, patient_account_id, visit_id, doctor_user_id,
+          request_type, requested_at, reason, status, queue_number, clinic_notes, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      insertAppt.run(
+        'appt_demo_1',
+        'clinic_citycare',
+        'pat_ananya',
+        'pacc_ananya',
+        'vis_2',
+        'usr_aarav',
+        'Confirmed',
+        todaySlot,
+        'Blood sugar & HbA1c report review',
+        'Checked In',
+        1,
+        'Vitals recorded at reception',
+        nowIso,
+        nowIso
+      );
+      insertAppt.run(
+        'appt_demo_2',
+        'clinic_citycare',
+        'pat_rohan',
+        'pacc_rohan',
+        null,
+        'usr_aarav',
+        'Booking',
+        tomorrowSlot,
+        'Persistent mild cough follow-up check',
+        'Requested',
+        null,
+        '',
+        nowIso,
+        nowIso
+      );
+    }
+  }
 }
 
 function linkPatientRecordsToAccount(db, patientAccount) {

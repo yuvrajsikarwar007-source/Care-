@@ -13,6 +13,7 @@ import {
   getCurrentUser,
   getClinicPatients,
   getClinicVisits,
+  getClinicAppointments,
   getTeamMembers,
   getPatientAccount,
   getPatientDashboard,
@@ -26,6 +27,12 @@ import {
   patientRegister,
   patientLogout,
   refreshPatientDashboard,
+  togglePatientMedicineAdherence,
+  requestPatientAppointment,
+  cancelPatientAppointment,
+  createClinicAppointment,
+  updateClinicAppointment,
+  deleteClinicAppointment,
   updateActiveClinic,
   addTeamMember,
   createPatient,
@@ -46,6 +53,9 @@ import {
   formatBytes,
   showToast,
   buildMedicineSchedule,
+  adherenceDoseKey,
+  computeVisitAdherence,
+  analyzePatientAllergies,
   buildPatientWhatsappSummary,
   hydrateIcons,
 } from './utils.js';
@@ -56,6 +66,7 @@ let authPortal = 'doctor'; // 'doctor' | 'patient'
 let authTab = 'login'; // 'login' | 'register'
 let globalQuery = '';
 let visitFilter = 'all';
+let queueFilter = 'active';
 
 let draft = createEmptyDraft();
 
@@ -101,6 +112,10 @@ const VIEW_META = {
     title: 'Clinic Overview',
     subtitle: 'Active patients, recent diagnoses, pending lab tests & uploaded prescriptions',
   },
+  queue: {
+    title: "Today's Queue & Appointments",
+    subtitle: 'Manage walk-in check-ins, daily queue tokens, booking requests & reschedule approvals',
+  },
   consultation: {
     title: 'New Patient Consultation',
     subtitle: 'Record disease, upload prescription, order lab tests, medicine schedule & next appointment',
@@ -137,8 +152,8 @@ const PATIENT_VIEW_META = {
     subtitle: 'Your diagnosis history, recommended tests, uploaded Rx & printable summaries',
   },
   appointments: {
-    title: 'Next Appointments',
-    subtitle: 'Scheduled follow-up visits with your doctor and clinic details',
+    title: 'Appointments & Booking',
+    subtitle: 'Book a clinic appointment, request a reschedule, and check your live queue status',
   },
 };
 
@@ -516,16 +531,20 @@ function renderPatientOverview(container, acc, dash) {
                 ${nextAppt.notes ? `<br/><strong>Note:</strong> ${escapeHtml(nextAppt.notes)}` : ''}
               </div>
             </div>
-            <button class="btn btn-secondary btn-sm" id="viewAllApptsBtn">All Appointments</button>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-secondary btn-sm" id="bookApptBannerBtn">+ Book Appointment</button>
+              <button class="btn btn-secondary btn-sm" id="viewAllApptsBtn">All Appointments</button>
+            </div>
           </div>
         `
         : `
           <div class="card" style="margin-bottom:18px;">
-            <div class="card-body" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+            <div class="card-body" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
               <div>
                 <strong>No upcoming appointment scheduled yet</strong>
-                <div style="font-size:13px;color:var(--text-muted);">When your doctor schedules a follow-up visit, the date, time, and clinic info will appear here.</div>
+                <div style="font-size:13px;color:var(--text-muted);">Book an appointment with a clinic or check back after your doctor schedules a follow-up.</div>
               </div>
+              <button class="btn btn-primary btn-sm" id="bookApptBannerBtn">+ Book Appointment</button>
             </div>
           </div>
         `
@@ -610,32 +629,62 @@ function renderPatientOverview(container, acc, dash) {
 
             <div class="card">
               <div class="card-header">
-                <h2 class="card-title">Daily Medicine Schedule</h2>
+                <div>
+                  <h2 class="card-title">Daily Medicine Schedule</h2>
+                  ${
+                    todaySchedule && todaySchedule.items.length > 0
+                      ? (() => {
+                          const adh = computeVisitAdherence(latestVisit);
+                          return `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">Overall adherence: <strong>${adh.takenCount}/${adh.totalCount}</strong> doses (${adh.percent}%)</div>`;
+                        })()
+                      : ''
+                  }
+                </div>
                 <button class="btn btn-primary btn-sm" id="openFullScheduleBtn">Full Date &amp; Time Plan</button>
               </div>
               <div class="card-body">
                 ${
                   !todaySchedule || todaySchedule.items.length === 0
                     ? `<div class="empty-state">No medicines prescribed yet.</div>`
-                    : `
-                      <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
-                        Day 1 (${escapeHtml(todaySchedule.dateLabel)}) — Follow exact meal instructions:
-                      </div>
-                      ${todaySchedule.items
-                        .map(
-                          (item) => `
-                          <div style="padding:10px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;background:var(--surface-alt);">
-                            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                              <span class="badge badge-teal">${escapeHtml(item.slot)} · ${escapeHtml(item.time)}</span>
-                              <span class="badge badge-blue">${escapeHtml(item.howToTake)}</span>
-                            </div>
-                            <div style="font-weight:700;margin-top:6px;">${escapeHtml(item.medicineName)} — ${escapeHtml(item.dosage)}</div>
-                            ${item.notes ? `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${escapeHtml(item.notes)}</div>` : ''}
+                    : (() => {
+                        const adh = computeVisitAdherence(latestVisit);
+                        return `
+                          <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+                            Day 1 (${escapeHtml(todaySchedule.dateLabel)}) — Check off each dose as you take it:
                           </div>
-                        `
-                        )
-                        .join('')}
-                    `
+                          ${todaySchedule.items
+                            .map((item) => {
+                              const isTaken = adh.takenSet.has(
+                                adherenceDoseKey(item.medicineId, item.dateKey, item.slot)
+                              );
+                              return `
+                                <div class="overview-dose-card ${isTaken ? 'dose-taken' : ''}">
+                                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                                      <span class="badge badge-teal">${escapeHtml(item.slot)} · ${escapeHtml(item.time)}</span>
+                                      <span class="badge badge-blue">${escapeHtml(item.howToTake)}</span>
+                                    </div>
+                                    <label class="adherence-check">
+                                      <input
+                                        type="checkbox"
+                                        ${isTaken ? 'checked' : ''}
+                                        data-adherence-check
+                                        data-visit-id="${escapeHtml(latestVisit.id)}"
+                                        data-med-id="${escapeHtml(item.medicineId)}"
+                                        data-dose-date="${escapeHtml(item.dateKey)}"
+                                        data-dose-slot="${escapeHtml(item.slot)}"
+                                      />
+                                      <span>${isTaken ? 'Taken' : 'Mark taken'}</span>
+                                    </label>
+                                  </div>
+                                  <div style="font-weight:700;margin-top:6px;">${escapeHtml(item.medicineName)} — ${escapeHtml(item.dosage)}</div>
+                                  ${item.notes ? `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${escapeHtml(item.notes)}</div>` : ''}
+                                </div>
+                              `;
+                            })
+                            .join('')}
+                        `;
+                      })()
                 }
               </div>
             </div>
@@ -648,6 +697,10 @@ function renderPatientOverview(container, acc, dash) {
     patientView = 'appointments';
     renderPatientPortal();
   });
+  container.querySelector('#bookApptBannerBtn')?.addEventListener('click', () => {
+    patientView = 'appointments';
+    renderPatientPortal();
+  });
   container.querySelector('#openFullScheduleBtn')?.addEventListener('click', () => {
     patientView = 'schedule';
     renderPatientPortal();
@@ -655,6 +708,7 @@ function renderPatientOverview(container, acc, dash) {
   container.querySelector('#openLatestRxBtn')?.addEventListener('click', () => {
     if (latestVisit) openPatientRxModal(acc, latestVisit);
   });
+  bindPatientAdherenceCheckboxes(container);
 }
 
 function renderPatientDoctors(container, dash) {
@@ -692,6 +746,29 @@ function renderPatientDoctors(container, dash) {
   `;
 }
 
+function bindPatientAdherenceCheckboxes(container) {
+  container.querySelectorAll('[data-adherence-check]').forEach((checkbox) => {
+    checkbox.addEventListener('change', async (e) => {
+      const el = e.target;
+      const nextTaken = Boolean(el.checked);
+      el.disabled = true;
+      try {
+        await togglePatientMedicineAdherence(el.dataset.visitId, {
+          medicineId: el.dataset.medId,
+          doseDate: el.dataset.doseDate,
+          doseSlot: el.dataset.doseSlot,
+          taken: nextTaken,
+        });
+        showToast(nextTaken ? 'Dose marked as taken' : 'Dose unmarked');
+      } catch (err) {
+        el.checked = !nextTaken;
+        el.disabled = false;
+        showToast(err.message);
+      }
+    });
+  });
+}
+
 function renderPatientSchedule(container, dash) {
   const visits = dash.visits || [];
   const visitsWithMeds = visits.filter((v) => v.medicines && v.medicines.length > 0);
@@ -704,6 +781,7 @@ function renderPatientSchedule(container, dash) {
   container.innerHTML = visitsWithMeds
     .map((v) => {
       const days = buildMedicineSchedule(v);
+      const adh = computeVisitAdherence(v);
       return `
         <div class="card" style="margin-bottom:18px;">
           <div class="card-header">
@@ -713,21 +791,40 @@ function renderPatientSchedule(container, dash) {
                 Prescribed by ${escapeHtml(v.doctor.name)} (${escapeHtml(v.doctor.clinicName)}) on ${escapeHtml(formatDate(v.visitDate))}
               </div>
             </div>
-            <span class="badge badge-teal">${v.medicines.length} Medicine${v.medicines.length === 1 ? '' : 's'}</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <span class="badge ${adh.takenCount > 0 ? 'badge-green' : 'badge-slate'}">
+                Adherence: ${adh.takenCount} / ${adh.totalCount} (${adh.percent}%)
+              </span>
+              <span class="badge badge-teal">${v.medicines.length} Medicine${v.medicines.length === 1 ? '' : 's'}</span>
+            </div>
           </div>
           <div class="card-body">
+            <div class="adherence-progress-wrap" aria-label="Medicine adherence progress">
+              <div class="adherence-progress-bar">
+                <div class="adherence-progress-fill" style="width:${adh.percent}%;"></div>
+              </div>
+              <span style="font-size:12px;color:var(--text-muted);">${adh.percent}% completed</span>
+            </div>
             ${days
-              .map(
-                (day) => `
+              .map((day) => {
+                const dayTaken = day.items.filter((item) =>
+                  adh.takenSet.has(adherenceDoseKey(item.medicineId, item.dateKey, item.slot))
+                ).length;
+                return `
                 <div class="schedule-day-card">
                   <div class="schedule-day-header">
                     <span>${escapeHtml(day.dateLabel)}</span>
-                    <span class="badge badge-slate">${day.items.length} Dose${day.items.length === 1 ? '' : 's'}</span>
+                    <span class="badge ${dayTaken === day.items.length && day.items.length > 0 ? 'badge-green' : 'badge-slate'}">
+                      ${dayTaken} / ${day.items.length} Taken
+                    </span>
                   </div>
                   ${day.items
-                    .map(
-                      (item) => `
-                      <div class="schedule-slot-row">
+                    .map((item) => {
+                      const isTaken = adh.takenSet.has(
+                        adherenceDoseKey(item.medicineId, item.dateKey, item.slot)
+                      );
+                      return `
+                      <div class="schedule-slot-row ${isTaken ? 'dose-taken' : ''}">
                         <div>
                           <span class="badge badge-teal">${escapeHtml(item.slot)}</span>
                           <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">${escapeHtml(item.time)}</div>
@@ -742,19 +839,35 @@ function renderPatientSchedule(container, dash) {
                         <div style="font-size:12.5px;color:var(--text-muted);">
                           ${escapeHtml(item.notes || 'Take as prescribed')}
                         </div>
+                        <div>
+                          <label class="adherence-check">
+                            <input
+                              type="checkbox"
+                              ${isTaken ? 'checked' : ''}
+                              data-adherence-check
+                              data-visit-id="${escapeHtml(v.id)}"
+                              data-med-id="${escapeHtml(item.medicineId)}"
+                              data-dose-date="${escapeHtml(item.dateKey)}"
+                              data-dose-slot="${escapeHtml(item.slot)}"
+                            />
+                            <span>${isTaken ? 'Taken' : 'Mark taken'}</span>
+                          </label>
+                        </div>
                       </div>
-                    `
-                    )
+                    `;
+                    })
                     .join('')}
                 </div>
-              `
-              )
+              `;
+              })
               .join('')}
           </div>
         </div>
       `;
     })
     .join('');
+
+  bindPatientAdherenceCheckboxes(container);
 }
 
 function renderPatientRecords(container, acc, dash) {
@@ -868,35 +981,249 @@ function renderPatientRecords(container, acc, dash) {
   );
 }
 
+function appointmentStatusBadgeClass(status) {
+  if (status === 'Requested') return 'badge-amber';
+  if (status === 'Confirmed') return 'badge-blue';
+  if (status === 'Checked In' || status === 'In Consultation') return 'badge-teal';
+  if (status === 'Completed') return 'badge-green';
+  if (status === 'Cancelled') return 'badge-red';
+  return 'badge-slate';
+}
+
 function renderPatientAppointments(container, dash) {
   const appts = dash.upcomingAppointments || [];
-  if (appts.length === 0) {
-    container.innerHTML = `<div class="card"><div class="card-body empty-state">You have no upcoming or scheduled appointments yet.</div></div>`;
-    return;
-  }
+  const requests = dash.appointments || [];
+  const clinics = dash.availableClinics || [];
+  const defaultClinicId =
+    (dash.doctorsMet && dash.doctorsMet[0]?.clinicId) || (clinics[0] && clinics[0].id) || '';
+  const tomorrowDefault = toLocalDateTimeInputValue(new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString());
 
-  container.innerHTML = appts
-    .map(
-      (a) => `
-      <div class="card" style="margin-bottom:14px;">
-        <div class="card-body" style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;">
-          <div>
-            <span class="badge badge-teal">${escapeHtml(formatCountdown(a.appointmentAt))}</span>
-            <h3 style="margin:8px 0 4px;font-size:18px;">${escapeHtml(formatDateTime(a.appointmentAt))}</h3>
-            <div style="font-weight:600;">${escapeHtml(a.doctor.name)} · ${escapeHtml(a.doctor.specialization)}</div>
-            <div style="font-size:13px;color:var(--text-muted);margin-top:3px;">
-              ${escapeHtml(a.doctor.clinicName)} — ${escapeHtml(a.doctor.clinicAddress || '')} (${escapeHtml(a.doctor.clinicPhone || '')})
-            </div>
-            <div style="font-size:13px;margin-top:8px;">
-              <strong>Related Diagnosis:</strong> ${escapeHtml(a.disease)}
-              ${a.notes ? `<br/><strong>Instructions:</strong> ${escapeHtml(a.notes)}` : ''}
-            </div>
-          </div>
+  container.innerHTML = `
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Book New Appointment</h2>
+          <div style="font-size:12px;color:var(--text-muted);">Choose a clinic/doctor and your preferred date &amp; time. Your request goes straight to the clinic queue.</div>
         </div>
       </div>
-    `
-    )
-    .join('');
+      <div class="card-body">
+        ${
+          clinics.length === 0
+            ? `<div class="empty-state">No clinics available to book yet.</div>`
+            : `
+              <form id="patientBookApptForm" class="form-grid-3">
+                <div class="field">
+                  <label for="pbClinic">Clinic &amp; Doctor *</label>
+                  <select id="pbClinic" required>
+                    ${clinics
+                      .map(
+                        (c) =>
+                          `<option value="${escapeHtml(c.id)}" ${c.id === defaultClinicId ? 'selected' : ''}>${escapeHtml(
+                            c.name
+                          )} — ${escapeHtml(c.doctorName)} (${escapeHtml(c.specialization || c.type)})</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="pbDate">Preferred Date &amp; Time *</label>
+                  <input id="pbDate" type="datetime-local" required value="${escapeHtml(tomorrowDefault)}" />
+                </div>
+                <div class="field">
+                  <label for="pbReason">Symptoms / Reason for Visit</label>
+                  <input id="pbReason" type="text" placeholder="e.g., Fever follow-up, routine checkup" />
+                </div>
+                <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;">
+                  <button type="submit" class="btn btn-primary">Request Appointment</button>
+                </div>
+              </form>
+            `
+        }
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-header">
+        <h2 class="card-title">My Appointment &amp; Reschedule Requests (${requests.length})</h2>
+      </div>
+      <div class="card-body">
+        ${
+          requests.length === 0
+            ? `<div class="empty-state">No booking or reschedule requests yet. Use the form above to request an appointment.</div>`
+            : requests
+                .map((r) => {
+                  const canCancel = r.status === 'Requested' || r.status === 'Confirmed';
+                  return `
+                    <div style="border:1px solid var(--border);border-radius:10px;padding:13px 15px;margin-bottom:10px;background:var(--surface-alt);display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+                      <div>
+                        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                          <span class="badge ${appointmentStatusBadgeClass(r.status)}">${escapeHtml(r.status)}</span>
+                          <span class="badge badge-slate">${escapeHtml(r.requestType)}</span>
+                          ${
+                            r.queueNumber
+                              ? `<span class="badge badge-teal">Queue Token #${escapeHtml(r.queueNumber)}</span>`
+                              : ''
+                          }
+                        </div>
+                        <div style="font-size:16px;font-weight:700;margin-top:6px;">
+                          ${escapeHtml(formatDateTime(r.requestedAt))}
+                        </div>
+                        <div style="font-size:13px;margin-top:2px;">
+                          <strong>${escapeHtml(r.clinic?.name || 'Clinic')}</strong> · ${escapeHtml(
+                            r.clinic?.doctorName || 'Doctor'
+                          )}
+                        </div>
+                        ${r.reason ? `<div style="font-size:12.5px;color:var(--text-muted);margin-top:4px;"><strong>Reason:</strong> ${escapeHtml(r.reason)}</div>` : ''}
+                        ${r.clinicNotes ? `<div style="font-size:12.5px;color:var(--primary-ink);margin-top:3px;"><strong>Clinic Note:</strong> ${escapeHtml(r.clinicNotes)}</div>` : ''}
+                      </div>
+                      <div style="display:flex;gap:6px;">
+                        ${
+                          canCancel
+                            ? `<button class="btn btn-danger btn-sm" data-cancel-pat-appt="${escapeHtml(r.id)}">Cancel</button>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')
+        }
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Doctor-Scheduled Follow-Up Visits (${appts.length})</h2>
+      </div>
+      <div class="card-body">
+        ${
+          appts.length === 0
+            ? `<div class="empty-state">No follow-up appointments scheduled by your doctor yet.</div>`
+            : appts
+                .map(
+                  (a) => `
+                  <div style="border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;">
+                    <div>
+                      <span class="badge badge-teal">${escapeHtml(formatCountdown(a.appointmentAt))}</span>
+                      <h3 style="margin:8px 0 4px;font-size:18px;">${escapeHtml(formatDateTime(a.appointmentAt))}</h3>
+                      <div style="font-weight:600;">${escapeHtml(a.doctor.name)} · ${escapeHtml(a.doctor.specialization)}</div>
+                      <div style="font-size:13px;color:var(--text-muted);margin-top:3px;">
+                        ${escapeHtml(a.doctor.clinicName)} — ${escapeHtml(a.doctor.clinicAddress || '')} (${escapeHtml(a.doctor.clinicPhone || '')})
+                      </div>
+                      <div style="font-size:13px;margin-top:8px;">
+                        <strong>Related Diagnosis:</strong> ${escapeHtml(a.disease)}
+                        ${a.notes ? `<br/><strong>Instructions:</strong> ${escapeHtml(a.notes)}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      class="btn btn-secondary btn-sm"
+                      data-pat-reschedule="${escapeHtml(a.visitId)}"
+                      data-clinic-id="${escapeHtml(a.clinicId)}"
+                      data-current-at="${escapeHtml(a.appointmentAt)}"
+                      data-disease="${escapeHtml(a.disease)}"
+                    >
+                      Request Reschedule
+                    </button>
+                  </div>
+                `
+                )
+                .join('')
+        }
+      </div>
+    </div>
+  `;
+
+  container.querySelector('#patientBookApptForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawDate = container.querySelector('#pbDate').value;
+    if (!rawDate) {
+      showToast('Please select a date and time.');
+      return;
+    }
+    try {
+      await requestPatientAppointment({
+        clinicId: container.querySelector('#pbClinic').value,
+        requestedAt: new Date(rawDate).toISOString(),
+        reason: container.querySelector('#pbReason').value.trim(),
+        requestType: 'Booking',
+      });
+      showToast('Appointment request sent to clinic!');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  container.querySelectorAll('[data-cancel-pat-appt]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        await cancelPatientAppointment(btn.dataset.cancelPatAppt);
+        showToast('Appointment request cancelled');
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
+  );
+
+  container.querySelectorAll('[data-pat-reschedule]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      openPatientRescheduleModal({
+        visitId: btn.dataset.patReschedule,
+        clinicId: btn.dataset.clinicId,
+        currentAt: btn.dataset.currentAt,
+        disease: btn.dataset.disease,
+      });
+    })
+  );
+}
+
+function openPatientRescheduleModal({ visitId, clinicId, currentAt, disease }) {
+  openModal(`
+    <div class="modal-card" style="max-width:500px;">
+      <div class="modal-header">
+        <strong>Request Appointment Reschedule</strong>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">
+          <strong>Related Visit:</strong> ${escapeHtml(disease)}<br/>
+          <strong>Current Slot:</strong> ${escapeHtml(formatDateTime(currentAt))}
+        </div>
+        <form id="patRescheduleForm" class="form-grid" style="grid-template-columns:1fr;">
+          <div class="field">
+            <label for="prNewAt">Preferred New Date &amp; Time *</label>
+            <input id="prNewAt" type="datetime-local" required value="${escapeHtml(toLocalDateTimeInputValue(currentAt))}" />
+          </div>
+          <div class="field">
+            <label for="prReason">Reason for Rescheduling</label>
+            <input id="prReason" type="text" placeholder="e.g., Unavailable on original date, prefer morning" />
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary">Send Reschedule Request</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('patRescheduleForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawDate = document.getElementById('prNewAt').value;
+    if (!rawDate) return;
+    try {
+      await requestPatientAppointment({
+        clinicId,
+        visitId,
+        requestedAt: new Date(rawDate).toISOString(),
+        reason: document.getElementById('prReason').value.trim() || 'Patient requested reschedule',
+        requestType: 'Reschedule',
+      });
+      closeModal();
+      showToast('Reschedule request sent to your clinic!');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 }
 
 function openPatientRxModal(acc, visit) {
@@ -949,6 +1276,15 @@ function renderSidebar() {
     btn.classList.toggle('active', btn.dataset.view === currentView);
   });
 
+  const activeQueueCount = getClinicAppointments().filter((a) =>
+    ['Requested', 'Checked In', 'In Consultation'].includes(a.status)
+  ).length;
+  const badgeEl = document.getElementById('queueNavBadge');
+  if (badgeEl) {
+    badgeEl.textContent = String(activeQueueCount);
+    badgeEl.classList.toggle('hidden', activeQueueCount === 0);
+  }
+
   const meta =
     currentView === 'consultation' && draft.editingVisitId
       ? {
@@ -988,6 +1324,7 @@ function loadVisitIntoDraft(visit) {
     medicines:
       visit.medicines && visit.medicines.length > 0
         ? visit.medicines.map((m) => ({
+            id: m.id,
             name: m.name || '',
             dosage: m.dosage || '1 Tablet',
             frequency: m.frequency || FREQUENCY_OPTIONS[0],
@@ -1021,7 +1358,11 @@ function renderDashboard(container) {
   const clinic = getActiveClinic();
   const patients = getClinicPatients();
   const visits = getClinicVisits();
+  const appointments = getClinicAppointments();
   const query = globalQuery.trim().toLowerCase();
+
+  const pendingReqCount = appointments.filter((a) => a.status === 'Requested').length;
+  const checkedInCount = appointments.filter((a) => a.status === 'Checked In' || a.status === 'In Consultation').length;
 
   const filteredVisits = visits.filter((v) => {
     if (!query) return true;
@@ -1060,6 +1401,20 @@ function renderDashboard(container) {
         <div class="stat-label">Uploaded Prescriptions</div>
         <div class="stat-value">${uploadedRxCount}</div>
         <div class="stat-hint">Stored securely on server</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-body" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:13px 18px;">
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <strong>Today's Queue &amp; Patient Requests:</strong>
+          <span class="badge ${checkedInCount > 0 ? 'badge-teal' : 'badge-slate'}">${checkedInCount} Waiting / In Consult</span>
+          <span class="badge ${pendingReqCount > 0 ? 'badge-amber' : 'badge-slate'}">${pendingReqCount} Pending Booking/Reschedule</span>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-secondary btn-sm" id="dashWalkinBtn">+ Walk-in Check-in</button>
+          <button class="btn btn-primary btn-sm" id="dashOpenQueueBtn">Open Queue &amp; Check-in</button>
+        </div>
       </div>
     </div>
 
@@ -1109,6 +1464,16 @@ function renderDashboard(container) {
                               <span class="badge badge-teal" style="margin-top:4px;">
                                 ${v.medicines.length} Med${v.medicines.length === 1 ? '' : 's'}
                               </span>
+                              ${
+                                v.medicines.length > 0
+                                  ? (() => {
+                                      const adh = computeVisitAdherence(v);
+                                      return `<span class="badge ${adh.takenCount > 0 ? 'badge-green' : 'badge-slate'}" style="margin-top:4px;">
+                                        Adherence: ${adh.takenCount}/${adh.totalCount} (${adh.percent}%)
+                                      </span>`;
+                                    })()
+                                  : ''
+                              }
                             </td>
                             <td>
                               <div style="display:flex;gap:6px;">
@@ -1165,6 +1530,8 @@ function renderDashboard(container) {
     </div>
   `;
 
+  container.querySelector('#dashOpenQueueBtn')?.addEventListener('click', () => navigate('queue'));
+  container.querySelector('#dashWalkinBtn')?.addEventListener('click', () => openClinicAppointmentModal('Walk-in'));
   container.querySelector('[data-action="go-visits"]')?.addEventListener('click', () => navigate('visits'));
   container.querySelector('[data-action="open-add-patient"]')?.addEventListener('click', () => openPatientFormModal());
   container.querySelectorAll('[data-open-visit]').forEach((btn) =>
@@ -1182,6 +1549,387 @@ function renderDashboard(container) {
   container.querySelectorAll('[data-consult-patient]').forEach((btn) =>
     btn.addEventListener('click', () => navigate('consultation', { patientId: btn.dataset.consultPatient }))
   );
+}
+
+/* ---------------- Today's Queue & Appointments View ---------------- */
+
+function renderQueue(container) {
+  const appointments = getClinicAppointments();
+  const q = globalQuery.trim().toLowerCase();
+  const todayKey = new Date().toISOString().slice(0, 10);
+
+  const requestedList = appointments.filter((a) => a.status === 'Requested');
+  const waitingList = appointments.filter((a) => a.status === 'Checked In');
+  const inConsultList = appointments.filter((a) => a.status === 'In Consultation');
+  const confirmedList = appointments.filter((a) => a.status === 'Confirmed');
+
+  const filtered = appointments.filter((a) => {
+    const matchesSearch =
+      !q ||
+      (a.patient?.fullName || '').toLowerCase().includes(q) ||
+      (a.patient?.phone || '').toLowerCase().includes(q) ||
+      (a.reason || '').toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+
+    if (queueFilter === 'requests') return a.status === 'Requested';
+    if (queueFilter === 'today') {
+      return (
+        a.status === 'Checked In' ||
+        a.status === 'In Consultation' ||
+        (String(a.requestedAt || '').slice(0, 10) === todayKey && a.status !== 'Cancelled')
+      );
+    }
+    if (queueFilter === 'active') return a.status !== 'Completed' && a.status !== 'Cancelled';
+    return true;
+  });
+
+  container.innerHTML = `
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">Pending Requests</div>
+        <div class="stat-value">${requestedList.length}</div>
+        <div class="stat-hint">Booking &amp; reschedule approvals</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Waiting (Checked In)</div>
+        <div class="stat-value">${waitingList.length}</div>
+        <div class="stat-hint">Assigned daily queue token</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">In Consultation</div>
+        <div class="stat-value">${inConsultList.length}</div>
+        <div class="stat-hint">Currently with doctor</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Confirmed Slots</div>
+        <div class="stat-value">${confirmedList.length}</div>
+        <div class="stat-hint">Ready for check-in</div>
+      </div>
+    </div>
+
+    ${
+      requestedList.length > 0
+        ? `
+          <div class="card" style="margin-bottom:18px;border-color:#fcd34d;">
+            <div class="card-header" style="background:#fffbeb;">
+              <h2 class="card-title">Patient Booking &amp; Reschedule Requests (${requestedList.length})</h2>
+              <span class="badge badge-amber">Action Required</span>
+            </div>
+            <div class="card-body">
+              ${requestedList
+                .map(
+                  (a) => `
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;background:#fff;flex-wrap:wrap;">
+                    <div>
+                      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                        <strong>${escapeHtml(a.patient?.fullName || 'Patient')}</strong>
+                        <span class="badge ${a.requestType === 'Reschedule' ? 'badge-amber' : 'badge-blue'}">${escapeHtml(a.requestType)}</span>
+                        <span style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(a.patient?.phone || '')}</span>
+                      </div>
+                      <div style="font-size:13.5px;font-weight:600;color:var(--primary-ink);margin-top:4px;">
+                        Requested: ${escapeHtml(formatDateTime(a.requestedAt))}
+                      </div>
+                      ${
+                        a.visit
+                          ? `<div style="font-size:12px;color:var(--text-muted);">Original visit: ${escapeHtml(
+                              a.visit.disease
+                            )}${a.visit.nextAppointmentAt ? ` (was ${escapeHtml(formatDateTime(a.visit.nextAppointmentAt))})` : ''}</div>`
+                          : ''
+                      }
+                      ${a.reason ? `<div style="font-size:12.5px;margin-top:3px;"><strong>Reason:</strong> ${escapeHtml(a.reason)}</div>` : ''}
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button class="btn btn-primary btn-sm" data-appt-action="confirm" data-appt-id="${escapeHtml(a.id)}">Confirm</button>
+                      <button class="btn btn-secondary btn-sm" data-appt-action="checkin" data-appt-id="${escapeHtml(a.id)}">Confirm &amp; Check In</button>
+                      <button class="btn btn-secondary btn-sm" data-appt-action="edit" data-appt-id="${escapeHtml(a.id)}">Adjust Time</button>
+                      <button class="btn btn-danger btn-sm" data-appt-action="cancel" data-appt-id="${escapeHtml(a.id)}">Decline</button>
+                    </div>
+                  </div>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+        : ''
+    }
+
+    <div class="card">
+      <div class="card-header">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <h2 class="card-title" style="margin-right:8px;">Queue &amp; Check-in Board (${filtered.length})</h2>
+          <button class="btn btn-sm ${queueFilter === 'active' ? 'btn-primary' : 'btn-secondary'}" data-qfilter="active">Active</button>
+          <button class="btn btn-sm ${queueFilter === 'today' ? 'btn-primary' : 'btn-secondary'}" data-qfilter="today">Today's Queue</button>
+          <button class="btn btn-sm ${queueFilter === 'requests' ? 'btn-primary' : 'btn-secondary'}" data-qfilter="requests">Requests</button>
+          <button class="btn btn-sm ${queueFilter === 'all' ? 'btn-primary' : 'btn-secondary'}" data-qfilter="all">All History</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" id="scheduleApptBtn">+ Schedule Slot</button>
+          <button class="btn btn-primary btn-sm" id="walkinCheckinBtn">+ Walk-in Check-in</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        ${
+          filtered.length === 0
+            ? `<div class="empty-state">No appointments in this queue view. Click <strong>+ Walk-in Check-in</strong> or <strong>+ Schedule Slot</strong> to add one.</div>`
+            : `<table>
+                <thead>
+                  <tr>
+                    <th>Token &amp; Status</th>
+                    <th>Patient</th>
+                    <th>Scheduled / Requested</th>
+                    <th>Type &amp; Reason</th>
+                    <th>Queue Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered
+                    .map(
+                      (a) => `
+                      <tr>
+                        <td>
+                          ${
+                            a.queueNumber
+                              ? `<div style="font-size:16px;font-weight:800;color:var(--primary-ink);">#${escapeHtml(a.queueNumber)}</div>`
+                              : `<div style="font-size:12px;color:var(--text-muted);">No token</div>`
+                          }
+                          <span class="badge ${appointmentStatusBadgeClass(a.status)}" style="margin-top:4px;">${escapeHtml(a.status)}</span>
+                        </td>
+                        <td>
+                          <strong>${escapeHtml(a.patient?.fullName || 'Unknown')}</strong>
+                          <div style="font-size:12px;color:var(--text-muted);">
+                            ${escapeHtml(a.patient?.phone || '—')}${a.patient ? ` · ${escapeHtml(a.patient.age)}y, ${escapeHtml(a.patient.gender)}` : ''}
+                          </div>
+                        </td>
+                        <td>
+                          <div style="font-weight:600;">${escapeHtml(formatDateTime(a.requestedAt))}</div>
+                          <div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(formatCountdown(a.requestedAt))}</div>
+                        </td>
+                        <td>
+                          <span class="badge badge-slate">${escapeHtml(a.requestType)}</span>
+                          ${a.reason ? `<div style="font-size:12.5px;margin-top:4px;">${escapeHtml(a.reason)}</div>` : ''}
+                          ${a.clinicNotes ? `<div style="font-size:11.5px;color:var(--primary-ink);margin-top:2px;">Note: ${escapeHtml(a.clinicNotes)}</div>` : ''}
+                        </td>
+                        <td>
+                          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                            ${
+                              a.status === 'Requested'
+                                ? `<button class="btn btn-primary btn-sm" data-appt-action="confirm" data-appt-id="${escapeHtml(a.id)}">Confirm</button>`
+                                : ''
+                            }
+                            ${
+                              a.status === 'Requested' || a.status === 'Confirmed'
+                                ? `<button class="btn btn-primary btn-sm" data-appt-action="checkin" data-appt-id="${escapeHtml(a.id)}">Check In</button>`
+                                : ''
+                            }
+                            ${
+                              a.status === 'Checked In'
+                                ? `<button class="btn btn-primary btn-sm" data-appt-action="start-consult" data-appt-id="${escapeHtml(a.id)}">Start Consult</button>`
+                                : ''
+                            }
+                            ${
+                              a.status === 'In Consultation' && a.patientId
+                                ? `<button class="btn btn-primary btn-sm" data-appt-action="write-rx" data-appt-id="${escapeHtml(a.id)}">+ Write Rx</button>`
+                                : ''
+                            }
+                            ${
+                              a.status === 'Checked In' || a.status === 'In Consultation'
+                                ? `<button class="btn btn-secondary btn-sm" data-appt-action="complete" data-appt-id="${escapeHtml(a.id)}">Complete</button>`
+                                : ''
+                            }
+                            ${
+                              a.status !== 'Completed' && a.status !== 'Cancelled'
+                                ? `
+                                  <button class="btn btn-secondary btn-sm" data-appt-action="edit" data-appt-id="${escapeHtml(a.id)}">Edit</button>
+                                  <button class="btn btn-danger btn-sm" data-appt-action="cancel" data-appt-id="${escapeHtml(a.id)}">Cancel</button>
+                                `
+                                : `<button class="btn btn-danger btn-sm" data-appt-action="delete" data-appt-id="${escapeHtml(a.id)}">Delete</button>`
+                            }
+                          </div>
+                        </td>
+                      </tr>
+                    `
+                    )
+                    .join('')}
+                </tbody>
+              </table>`
+        }
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll('[data-qfilter]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      queueFilter = btn.dataset.qfilter;
+      renderQueue(container);
+    })
+  );
+
+  container.querySelector('#walkinCheckinBtn').addEventListener('click', () => openClinicAppointmentModal('Walk-in'));
+  container.querySelector('#scheduleApptBtn').addEventListener('click', () => openClinicAppointmentModal('Confirmed'));
+
+  container.querySelectorAll('[data-appt-action]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const action = btn.dataset.apptAction;
+      const apptId = btn.dataset.apptId;
+      const appt = getClinicAppointments().find((x) => x.id === apptId);
+      if (!appt) return;
+
+      try {
+        if (action === 'confirm') {
+          await updateClinicAppointment(apptId, { status: 'Confirmed' });
+          showToast('Appointment confirmed');
+        } else if (action === 'checkin') {
+          const updated = await updateClinicAppointment(apptId, { status: 'Checked In' });
+          showToast(`Checked in — Queue Token #${updated.queueNumber || ''}`);
+        } else if (action === 'start-consult') {
+          await updateClinicAppointment(apptId, { status: 'In Consultation' });
+          showToast('Moved to In Consultation');
+        } else if (action === 'write-rx') {
+          if (appt.patientId) navigate('consultation', { patientId: appt.patientId });
+        } else if (action === 'complete') {
+          await updateClinicAppointment(apptId, { status: 'Completed' });
+          showToast('Appointment marked Completed');
+        } else if (action === 'cancel') {
+          await updateClinicAppointment(apptId, { status: 'Cancelled' });
+          showToast('Appointment cancelled');
+        } else if (action === 'delete') {
+          await deleteClinicAppointment(apptId);
+          showToast('Appointment deleted');
+        } else if (action === 'edit') {
+          openEditClinicAppointmentModal(appt);
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
+  );
+}
+
+function openClinicAppointmentModal(mode = 'Walk-in') {
+  const patients = getClinicPatients();
+  const isWalkin = mode === 'Walk-in';
+  const defaultDate = toLocalDateTimeInputValue(new Date().toISOString());
+
+  openModal(`
+    <div class="modal-card" style="max-width:540px;">
+      <div class="modal-header">
+        <strong>${isWalkin ? 'Walk-in Check-in (Today’s Queue)' : 'Schedule Clinic Appointment'}</strong>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body">
+        ${
+          patients.length === 0
+            ? `<div class="empty-state">No registered patients yet. Add a patient first in Patients Directory.</div>`
+            : `
+              <form id="clinicApptModalForm" class="form-grid" style="grid-template-columns:1fr;">
+                <div class="field">
+                  <label for="caPatient">Select Patient *</label>
+                  <select id="caPatient" required>
+                    ${patients
+                      .map(
+                        (p) =>
+                          `<option value="${escapeHtml(p.id)}">${escapeHtml(p.fullName)} (${escapeHtml(p.age)}y, ${escapeHtml(p.phone)})</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="caDate">Date &amp; Time *</label>
+                  <input id="caDate" type="datetime-local" required value="${escapeHtml(defaultDate)}" />
+                </div>
+                <div class="field">
+                  <label for="caReason">Reason / Chief Complaint</label>
+                  <input id="caReason" type="text" placeholder="e.g., Walk-in fever checkup" />
+                </div>
+                <div class="field">
+                  <label for="caNotes">Reception / Triage Note</label>
+                  <input id="caNotes" type="text" placeholder="e.g., Priority, BP checked at desk" />
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+                  <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+                  <button type="submit" class="btn btn-primary">${isWalkin ? 'Check In & Assign Token' : 'Schedule Appointment'}</button>
+                </div>
+              </form>
+            `
+        }
+      </div>
+    </div>
+  `);
+
+  document.getElementById('clinicApptModalForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawDate = document.getElementById('caDate').value;
+    try {
+      const created = await createClinicAppointment({
+        patientId: document.getElementById('caPatient').value,
+        requestedAt: rawDate ? new Date(rawDate).toISOString() : new Date().toISOString(),
+        reason: document.getElementById('caReason').value.trim(),
+        clinicNotes: document.getElementById('caNotes').value.trim(),
+        requestType: isWalkin ? 'Walk-in' : 'Confirmed',
+        status: isWalkin ? 'Checked In' : 'Confirmed',
+      });
+      closeModal();
+      showToast(
+        created.queueNumber
+          ? `Checked in — Queue Token #${created.queueNumber}`
+          : 'Appointment scheduled'
+      );
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+function openEditClinicAppointmentModal(appt) {
+  openModal(`
+    <div class="modal-card" style="max-width:520px;">
+      <div class="modal-header">
+        <strong>Adjust Appointment: ${escapeHtml(appt.patient?.fullName || 'Patient')}</strong>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body">
+        <form id="editClinicApptForm" class="form-grid" style="grid-template-columns:1fr;">
+          <div class="field">
+            <label for="ecaDate">Date &amp; Time *</label>
+            <input id="ecaDate" type="datetime-local" required value="${escapeHtml(toLocalDateTimeInputValue(appt.requestedAt))}" />
+          </div>
+          <div class="field">
+            <label for="ecaStatus">Status</label>
+            <select id="ecaStatus">
+              ${['Requested', 'Confirmed', 'Checked In', 'In Consultation', 'Completed', 'Cancelled']
+                .map((s) => `<option ${appt.status === s ? 'selected' : ''}>${s}</option>`)
+                .join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="ecaNotes">Clinic Note (Visible to Patient)</label>
+            <input id="ecaNotes" type="text" placeholder="e.g., Confirmed for 11:00 AM slot" value="${escapeHtml(appt.clinicNotes || '')}" />
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Appointment</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('editClinicApptForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawDate = document.getElementById('ecaDate').value;
+    try {
+      await updateClinicAppointment(appt.id, {
+        requestedAt: new Date(rawDate).toISOString(),
+        status: document.getElementById('ecaStatus').value,
+        clinicNotes: document.getElementById('ecaNotes').value.trim(),
+      });
+      closeModal();
+      showToast('Appointment updated');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 }
 
 /* ---------------- New Consultation View ---------------- */
@@ -1310,6 +2058,7 @@ function renderConsultation(container) {
                   </div>
                 `
             }
+            <div id="consultAllergyAlert"></div>
           </div>
         </div>
 
@@ -1402,6 +2151,7 @@ function renderConsultation(container) {
                 (m, idx) => `<button type="button" class="chip" data-med-preset="${idx}">+ ${escapeHtml(m.name)}</button>`
               ).join('')}
             </div>
+            <div id="medsAllergyAlert"></div>
             <div id="medsBuilderList" class="builder-list"></div>
           </div>
         </div>
@@ -1448,7 +2198,77 @@ function renderConsultation(container) {
   renderUploadPreview();
   renderTestsBuilder();
   renderMedsBuilder();
+  renderAllergyAlerts();
   renderLivePreview();
+}
+
+function getConsultationAllergyAnalysis() {
+  const activeAllergies = draft.showQuickPatient
+    ? draft.quickPatient.allergies
+    : getPatientById(draft.patientId)?.allergies || '';
+  return analyzePatientAllergies(activeAllergies, draft.medicines);
+}
+
+function renderAllergyAlerts() {
+  const analysis = getConsultationAllergyAnalysis();
+  const patientBannerEl = document.getElementById('consultAllergyAlert');
+  const medsBannerEl = document.getElementById('medsAllergyAlert');
+
+  const bannerHtml = !analysis.hasAllergies
+    ? ''
+    : `
+      <div class="alert-danger" role="alert">
+        <div class="alert-danger-title">
+          ⚠ Allergy Alert: Patient has known allergy to <strong>${escapeHtml(analysis.rawAllergies)}</strong>
+        </div>
+        ${
+          analysis.conflicts.length > 0
+            ? `<div class="alert-danger-sub">
+                <strong>Prescription Conflict Detected:</strong>
+                ${analysis.conflicts
+                  .map(
+                    (c) =>
+                      `<strong>${escapeHtml(c.medicineName)}</strong> conflicts with <em>${escapeHtml(c.matchedAllergy)}</em>`
+                  )
+                  .join('; ')}. Please review before saving.
+              </div>`
+            : `<div class="alert-danger-sub">Verify all prescribed medicines against this allergy before prescribing.</div>`
+        }
+      </div>
+    `;
+
+  if (patientBannerEl) patientBannerEl.innerHTML = bannerHtml;
+  if (medsBannerEl) {
+    medsBannerEl.innerHTML =
+      analysis.conflicts.length > 0
+        ? `
+          <div class="alert-danger" role="alert" style="margin-bottom:12px;">
+            <div class="alert-danger-title">
+              ⚠ Medicine–Allergy Conflict (${analysis.conflicts.length})
+            </div>
+            <div class="alert-danger-sub">
+              ${analysis.conflicts
+                .map(
+                  (c) =>
+                    `<strong>${escapeHtml(c.medicineName)}</strong> may trigger patient's <strong>${escapeHtml(c.matchedAllergy)}</strong> allergy.`
+                )
+                .join(' · ')}
+            </div>
+          </div>
+        `
+        : '';
+  }
+
+  document.querySelectorAll('#medsBuilderList .med-row').forEach((row, idx) => {
+    const matched = analysis.conflictMap.get(idx);
+    row.classList.toggle('med-row-allergy', Boolean(matched));
+    const badgeEl = row.querySelector('[data-med-allergy-note]');
+    if (badgeEl) {
+      badgeEl.innerHTML = matched
+        ? `<span class="badge badge-red">⚠ Conflicts with allergy: ${escapeHtml(matched.join(', '))}</span>`
+        : '';
+    }
+  });
 }
 
 function bindConsultationEvents(container) {
@@ -1470,6 +2290,7 @@ function bindConsultationEvents(container) {
   if (patSelect) {
     patSelect.addEventListener('change', (e) => {
       draft.patientId = e.target.value;
+      renderAllergyAlerts();
       renderLivePreview();
     });
   }
@@ -1478,6 +2299,9 @@ function bindConsultationEvents(container) {
     const bindQp = (id, key) => {
       container.querySelector(id).addEventListener('input', (e) => {
         draft.quickPatient[key] = e.target.value;
+        if (key === 'allergies') {
+          renderAllergyAlerts();
+        }
         renderLivePreview();
       });
     };
@@ -1624,6 +2448,7 @@ function bindConsultationEvents(container) {
         draft.medicines.push({ ...preset });
       }
       renderMedsBuilder();
+      renderAllergyAlerts();
       renderLivePreview();
     })
   );
@@ -1638,6 +2463,7 @@ function bindConsultationEvents(container) {
       notes: '',
     });
     renderMedsBuilder();
+    renderAllergyAlerts();
     renderLivePreview();
   });
 
@@ -1751,10 +2577,13 @@ function renderMedsBuilder() {
     return;
   }
 
+  const analysis = getConsultationAllergyAnalysis();
+
   list.innerHTML = draft.medicines
-    .map(
-      (m, idx) => `
-      <div class="med-row">
+    .map((m, idx) => {
+      const matched = analysis.conflictMap.get(idx);
+      return `
+      <div class="med-row ${matched ? 'med-row-allergy' : ''}">
         <div class="field">
           <label>Medicine Name</label>
           <input type="text" data-med-field="name" data-idx="${idx}" placeholder="e.g., Paracetamol 500mg" value="${escapeHtml(m.name)}" />
@@ -1786,10 +2615,13 @@ function renderMedsBuilder() {
         <button type="button" class="btn btn-danger btn-sm" data-remove-med="${idx}">✕</button>
         <div class="field med-row-notes">
           <input type="text" data-med-field="notes" data-idx="${idx}" placeholder="Special instruction (e.g., Complete full course, avoid milk)" value="${escapeHtml(m.notes)}" />
+          <div data-med-allergy-note style="margin-top:4px;">
+            ${matched ? `<span class="badge badge-red">⚠ Conflicts with allergy: ${escapeHtml(matched.join(', '))}</span>` : ''}
+          </div>
         </div>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 
   list.querySelectorAll('[data-med-field]').forEach((input) => {
@@ -1797,6 +2629,9 @@ function renderMedsBuilder() {
       const idx = Number(e.target.dataset.idx);
       const field = e.target.dataset.medField;
       draft.medicines[idx][field] = e.target.value;
+      if (field === 'name') {
+        renderAllergyAlerts();
+      }
       renderLivePreview();
     };
     input.addEventListener('input', handler);
@@ -1807,6 +2642,7 @@ function renderMedsBuilder() {
     btn.addEventListener('click', () => {
       draft.medicines.splice(Number(btn.dataset.removeMed), 1);
       renderMedsBuilder();
+      renderAllergyAlerts();
       renderLivePreview();
     });
   });
@@ -1823,9 +2659,11 @@ function renderLivePreview() {
         age: draft.quickPatient.age || '—',
         gender: draft.quickPatient.gender || '—',
         phone: draft.quickPatient.phone || '—',
+        allergies: draft.quickPatient.allergies || 'None known',
       }
-    : getPatientById(draft.patientId) || { fullName: 'Select Patient', age: '—', gender: '—', phone: '—' };
+    : getPatientById(draft.patientId) || { fullName: 'Select Patient', age: '—', gender: '—', phone: '—', allergies: 'None known' };
 
+  const allergyAnalysis = analyzePatientAllergies(patient.allergies, draft.medicines);
   const validTests = draft.tests.filter((t) => t.name.trim());
   const validMeds = draft.medicines.filter((m) => m.name.trim());
 
@@ -1838,7 +2676,22 @@ function renderLivePreview() {
     <div style="font-size:13px;background:var(--surface-alt);padding:9px 11px;border-radius:8px;border:1px solid var(--border);margin-bottom:10px;">
       <strong>${escapeHtml(patient.fullName)}</strong> · ${escapeHtml(patient.age)}y, ${escapeHtml(patient.gender)}
       <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(patient.phone)}</div>
+      ${
+        allergyAnalysis.hasAllergies
+          ? `<div style="margin-top:5px;"><span class="badge badge-red">Allergy: ${escapeHtml(allergyAnalysis.rawAllergies)}</span></div>`
+          : ''
+      }
     </div>
+
+    ${
+      allergyAnalysis.conflicts.length > 0
+        ? `<div class="alert-danger" style="margin-bottom:10px;padding:8px 10px;font-size:12px;">
+            <strong>⚠ Allergy Conflict:</strong> ${allergyAnalysis.conflicts
+              .map((c) => `${escapeHtml(c.medicineName)} (${escapeHtml(c.matchedAllergy)})`)
+              .join(', ')}
+          </div>`
+        : ''
+    }
 
     <div style="margin-bottom:10px;">
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">Disease / Diagnosis</div>
@@ -1942,6 +2795,7 @@ async function saveDraftConsultation(container) {
     const cleanMeds = draft.medicines
       .filter((m) => m.name.trim())
       .map((m) => ({
+        ...(m.id ? { id: m.id } : {}),
         name: m.name.trim(),
         dosage: m.dosage.trim() || '1 Dose',
         frequency: m.frequency,
@@ -2171,7 +3025,16 @@ function renderVisits(container) {
                             ${
                               v.medicines.length === 0
                                 ? `<span style="color:var(--text-muted);font-size:12.5px;">None</span>`
-                                : v.medicines
+                                : `
+                                  ${(() => {
+                                    const adh = computeVisitAdherence(v);
+                                    return `<div style="margin-bottom:6px;">
+                                      <span class="badge ${adh.takenCount > 0 ? 'badge-green' : 'badge-slate'}">
+                                        Patient Adherence: ${adh.takenCount}/${adh.totalCount} (${adh.percent}%)
+                                      </span>
+                                    </div>`;
+                                  })()}
+                                  ${v.medicines
                                     .map(
                                       (m) => `
                                       <div style="font-size:12.5px;margin-bottom:4px;">
@@ -2179,7 +3042,8 @@ function renderVisits(container) {
                                       </div>
                                     `
                                     )
-                                    .join('')
+                                    .join('')}
+                                `
                             }
                           </td>
                           <td>
@@ -2703,9 +3567,38 @@ function openPatientHistoryModal(patientId) {
                     }
                     ${
                       v.medicines.length > 0
-                        ? `<div style="font-size:13px;margin-top:8px;"><strong>Medicines:</strong> ${v.medicines
-                            .map((m) => `${escapeHtml(m.name)} — ${escapeHtml(m.frequency)}, ${escapeHtml(m.howToTake)}`)
-                            .join(' | ')}</div>`
+                        ? (() => {
+                            const adh = computeVisitAdherence(v);
+                            const medNameById = new Map(v.medicines.map((m) => [m.id, m.name]));
+                            const recentTaken = (v.adherence || []).slice(0, 4);
+                            return `
+                              <div style="font-size:13px;margin-top:8px;"><strong>Medicines:</strong> ${v.medicines
+                                .map((m) => `${escapeHtml(m.name)} — ${escapeHtml(m.frequency)}, ${escapeHtml(m.howToTake)}`)
+                                .join(' | ')}</div>
+                              <div style="margin-top:8px;padding:8px 10px;background:#fff;border:1px solid var(--border);border-radius:8px;">
+                                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;">
+                                  <strong>Medicine Adherence Tracker</strong>
+                                  <span class="badge ${adh.takenCount > 0 ? 'badge-green' : 'badge-slate'}">
+                                    ${adh.takenCount} / ${adh.totalCount} doses taken (${adh.percent}%)
+                                  </span>
+                                </div>
+                                ${
+                                  recentTaken.length > 0
+                                    ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:5px;">
+                                        Recent doses taken: ${recentTaken
+                                          .map(
+                                            (a) =>
+                                              `${escapeHtml(a.doseDate)} (${escapeHtml(a.doseSlot)}: ${escapeHtml(
+                                                medNameById.get(a.medicineId) || 'Medicine'
+                                              )})`
+                                          )
+                                          .join(' · ')}
+                                      </div>`
+                                    : `<div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">Patient has not checked off any doses yet.</div>`
+                                }
+                              </div>
+                            `;
+                          })()
                         : ''
                     }
                     ${
@@ -2989,6 +3882,7 @@ function render() {
 
     const container = document.getElementById('mainContent');
     if (currentView === 'dashboard') renderDashboard(container);
+    else if (currentView === 'queue') renderQueue(container);
     else if (currentView === 'consultation') renderConsultation(container);
     else if (currentView === 'patients') renderPatients(container);
     else if (currentView === 'visits') renderVisits(container);
