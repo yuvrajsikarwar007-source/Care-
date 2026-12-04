@@ -292,3 +292,258 @@ test('CarePulse multi-tenant SaaS API & Patient Portal end-to-end', async () => 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Edit Patients (re-link Patient Portal), Reschedule/Edit Visits & Delete with tenant isolation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-edit-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = createDatabase(dbPath);
+
+  try {
+    // Clinic A & Clinic B
+    const regA = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/register',
+      body: {
+        clinicName: 'Edit Test Clinic A',
+        doctorName: 'Dr. One',
+        email: 'one@clinic.test',
+        password: 'password123',
+      },
+    });
+    assert.equal(regA.status, 201);
+    const cookieA = extractCookie(regA.headers, 'carepulse_session');
+
+    const regB = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/register',
+      body: {
+        clinicName: 'Edit Test Clinic B',
+        doctorName: 'Dr. Two',
+        email: 'two@clinic.test',
+        password: 'password123',
+      },
+    });
+    assert.equal(regB.status, 201);
+    const cookieB = extractCookie(regB.headers, 'carepulse_session');
+
+    // Patient registers on Patient Portal
+    const patReg = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/register',
+      body: {
+        fullName: 'Meera Nair',
+        email: 'meera@patient.test',
+        password: 'patientpass123',
+        phone: '+91 98123 45678',
+      },
+    });
+    assert.equal(patReg.status, 201);
+    const patCookie = extractCookie(patReg.headers, 'carepulse_patient_session');
+
+    // Doctor creates patient with WRONG phone and empty email -> not linked initially
+    const createPat = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patients',
+      cookie: cookieA,
+      body: {
+        fullName: 'Meera N.',
+        age: 29,
+        gender: 'Female',
+        phone: '+91 90000 00000',
+        email: '',
+        bloodGroup: 'A+',
+        allergies: 'None known',
+      },
+    });
+    assert.equal(createPat.status, 201);
+    assert.equal(createPat.json.patient.patientAccountId, null);
+    const patientId = createPat.json.patient.id;
+
+    // Doctor creates a visit for that patient
+    const initialAppt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+    const createVis = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits',
+      cookie: cookieA,
+      body: {
+        patientId,
+        disease: 'Seasonal Flu',
+        symptoms: 'Fever and cough',
+        vitals: { bp: '110/70', temp: '100.8°F', pulse: '90 bpm', spo2: '98%' },
+        notes: 'Rest and hydration',
+        nextAppointmentAt: initialAppt,
+        nextAppointmentNotes: 'Initial follow-up',
+        tests: [{ name: 'CBC', instructions: 'Morning', status: 'Ordered' }],
+        medicines: [
+          {
+            name: 'Paracetamol 500mg',
+            dosage: '1 Tablet',
+            frequency: '1-0-1 (Morning & Night)',
+            howToTake: 'After Food',
+            duration: '3 days',
+            notes: '',
+          },
+        ],
+      },
+    });
+    assert.equal(createVis.status, 201);
+    const visitId = createVis.json.visit.id;
+
+    // Patient dashboard has 0 visits before phone/email is fixed
+    const dashBefore = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: patCookie,
+    });
+    assert.equal(dashBefore.status, 200);
+    assert.equal(dashBefore.json.visits.length, 0);
+
+    // Clinic B cannot PATCH or DELETE Clinic A's patient or visit
+    const forbiddenPatPatch = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/patients/${patientId}`,
+      cookie: cookieB,
+      body: { fullName: 'Hacked' },
+    });
+    assert.equal(forbiddenPatPatch.status, 404);
+
+    const forbiddenVisPatch = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}`,
+      cookie: cookieB,
+      body: { disease: 'Hacked' },
+    });
+    assert.equal(forbiddenVisPatch.status, 404);
+
+    // Clinic A fixes patient's phone & email -> links to Meera's Patient Portal
+    const patchPat = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/patients/${patientId}`,
+      cookie: cookieA,
+      body: {
+        fullName: 'Meera Nair',
+        phone: '+91 98123 45678',
+        email: 'meera@patient.test',
+        allergies: 'Ibuprofen',
+      },
+    });
+    assert.equal(patchPat.status, 200);
+    assert.equal(patchPat.json.patient.fullName, 'Meera Nair');
+    assert.equal(patchPat.json.patient.allergies, 'Ibuprofen');
+    assert.ok(patchPat.json.patient.patientAccountId);
+
+    // Clinic A reschedules ONLY nextAppointmentAt & notes -> preserves disease, tests & medicines
+    const rescheduledAppt = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
+    const rescheduleVis = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}`,
+      cookie: cookieA,
+      body: {
+        nextAppointmentAt: rescheduledAppt,
+        nextAppointmentNotes: 'Rescheduled due to travel',
+      },
+    });
+    assert.equal(rescheduleVis.status, 200);
+    assert.equal(rescheduleVis.json.visit.disease, 'Seasonal Flu');
+    assert.equal(rescheduleVis.json.visit.nextAppointmentAt, rescheduledAppt);
+    assert.equal(rescheduleVis.json.visit.tests.length, 1);
+    assert.equal(rescheduleVis.json.visit.medicines.length, 1);
+
+    // Clinic A updates vitals, disease & medicines
+    const editVis = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}`,
+      cookie: cookieA,
+      body: {
+        disease: 'Viral Upper Respiratory Infection',
+        vitals: { bp: '116/76', temp: '99.1°F', pulse: '82 bpm', spo2: '99%' },
+        medicines: [
+          {
+            name: 'Cetirizine 10mg',
+            dosage: '1 Tablet',
+            frequency: '0-0-1 (Night Only)',
+            howToTake: 'At Bedtime',
+            duration: '5 days',
+            notes: 'Updated Rx',
+          },
+        ],
+      },
+    });
+    assert.equal(editVis.status, 200);
+    assert.equal(editVis.json.visit.disease, 'Viral Upper Respiratory Infection');
+    assert.equal(editVis.json.visit.vitals.temp, '99.1°F');
+    assert.equal(editVis.json.visit.medicines.length, 1);
+    assert.equal(editVis.json.visit.medicines[0].name, 'Cetirizine 10mg');
+    assert.equal(editVis.json.visit.tests.length, 1);
+
+    // Patient dashboard now reflects linked record, updated diagnosis/medicines & rescheduled appointment
+    const dashAfter = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: patCookie,
+    });
+    assert.equal(dashAfter.status, 200);
+    assert.equal(dashAfter.json.visits.length, 1);
+    assert.equal(dashAfter.json.visits[0].disease, 'Viral Upper Respiratory Infection');
+    assert.equal(dashAfter.json.visits[0].medicines[0].name, 'Cetirizine 10mg');
+    assert.equal(dashAfter.json.upcomingAppointments[0].appointmentAt, rescheduledAppt);
+    assert.equal(dashAfter.json.upcomingAppointments[0].notes, 'Rescheduled due to travel');
+
+    // Delete visit and patient
+    const delVis = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'DELETE',
+      url: `/api/visits/${visitId}`,
+      cookie: cookieA,
+    });
+    assert.equal(delVis.status, 200);
+
+    const delPat = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'DELETE',
+      url: `/api/patients/${patientId}`,
+      cookie: cookieA,
+    });
+    assert.equal(delPat.status, 200);
+
+    const listAfterDel = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patients',
+      cookie: cookieA,
+    });
+    assert.equal(listAfterDel.json.patients.length, 0);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -29,14 +29,19 @@ import {
   updateActiveClinic,
   addTeamMember,
   createPatient,
+  updatePatient,
+  deletePatient,
   uploadPrescriptionFile,
   createVisit,
+  updateVisit,
+  deleteVisit,
   toggleVisitTestStatus,
 } from './store.js';
 import {
   escapeHtml,
   formatDate,
   formatDateTime,
+  toLocalDateTimeInputValue,
   formatCountdown,
   formatBytes,
   showToast,
@@ -56,6 +61,7 @@ let draft = createEmptyDraft();
 
 function createEmptyDraft(patientId = '') {
   return {
+    editingVisitId: null,
     patientId,
     showQuickPatient: false,
     quickPatient: {
@@ -943,15 +949,67 @@ function renderSidebar() {
     btn.classList.toggle('active', btn.dataset.view === currentView);
   });
 
-  const meta = VIEW_META[currentView] || VIEW_META.dashboard;
+  const meta =
+    currentView === 'consultation' && draft.editingVisitId
+      ? {
+          title: 'Edit Consultation & Prescription',
+          subtitle: 'Update diagnosis, vitals, lab tests, medicines, or reschedule follow-up appointment',
+        }
+      : VIEW_META[currentView] || VIEW_META.dashboard;
   document.getElementById('pageTitle').textContent = meta.title;
   document.getElementById('pageSubtitle').textContent = meta.subtitle;
 }
 
+function loadVisitIntoDraft(visit) {
+  draft = {
+    editingVisitId: visit.id,
+    patientId: visit.patientId,
+    showQuickPatient: false,
+    quickPatient: createEmptyDraft().quickPatient,
+    disease: visit.disease || '',
+    symptoms: visit.symptoms || '',
+    vitals: {
+      bp: visit.vitals?.bp || '',
+      temp: visit.vitals?.temp || '',
+      pulse: visit.vitals?.pulse || '',
+      spo2: visit.vitals?.spo2 || '',
+    },
+    notes: visit.notes || '',
+    nextAppointmentAt: toLocalDateTimeInputValue(visit.nextAppointmentAt),
+    nextAppointmentNotes: visit.nextAppointmentNotes || '',
+    uploadedRx: visit.uploadedRx ? { ...visit.uploadedRx } : null,
+    uploadingRx: false,
+    saving: false,
+    tests: (visit.tests || []).map((t) => ({
+      name: t.name || '',
+      instructions: t.instructions || '',
+      status: t.status || 'Ordered',
+    })),
+    medicines:
+      visit.medicines && visit.medicines.length > 0
+        ? visit.medicines.map((m) => ({
+            name: m.name || '',
+            dosage: m.dosage || '1 Tablet',
+            frequency: m.frequency || FREQUENCY_OPTIONS[0],
+            howToTake: m.howToTake || HOW_TO_TAKE_OPTIONS[0],
+            duration: m.duration || '5 days',
+            notes: m.notes || '',
+          }))
+        : createEmptyDraft().medicines,
+  };
+}
+
 function navigate(view, options = {}) {
   currentView = view;
-  if (options.patientId) {
+  if (options.editVisitId) {
+    const visit = getClinicVisits().find((v) => v.id === options.editVisitId);
+    if (visit) {
+      loadVisitIntoDraft(visit);
+    }
+  } else if (options.patientId) {
     draft = createEmptyDraft(options.patientId);
+  } else if (view === 'consultation' && !options.keepDraft && draft.editingVisitId) {
+    draft = createEmptyDraft();
   }
   document.getElementById('sidebar').classList.remove('open');
   render();
@@ -1053,7 +1111,10 @@ function renderDashboard(container) {
                               </span>
                             </td>
                             <td>
-                              <button class="btn btn-secondary btn-sm" data-open-visit="${escapeHtml(v.id)}">View Rx</button>
+                              <div style="display:flex;gap:6px;">
+                                <button class="btn btn-secondary btn-sm" data-open-visit="${escapeHtml(v.id)}">View Rx</button>
+                                <button class="btn btn-secondary btn-sm" data-edit-visit="${escapeHtml(v.id)}">Edit</button>
+                              </div>
                             </td>
                           </tr>
                         `;
@@ -1090,6 +1151,7 @@ function renderDashboard(container) {
                           </div>
                         </div>
                         <div style="display:flex;gap:6px;flex-shrink:0;">
+                          <button class="btn btn-secondary btn-sm" data-edit-patient="${escapeHtml(p.id)}">Edit</button>
                           <button class="btn btn-secondary btn-sm" data-open-patient="${escapeHtml(p.id)}">History</button>
                           <button class="btn btn-primary btn-sm" data-consult-patient="${escapeHtml(p.id)}">Consult</button>
                         </div>
@@ -1104,9 +1166,15 @@ function renderDashboard(container) {
   `;
 
   container.querySelector('[data-action="go-visits"]')?.addEventListener('click', () => navigate('visits'));
-  container.querySelector('[data-action="open-add-patient"]')?.addEventListener('click', openAddPatientModal);
+  container.querySelector('[data-action="open-add-patient"]')?.addEventListener('click', () => openPatientFormModal());
   container.querySelectorAll('[data-open-visit]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-edit-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => navigate('consultation', { editVisitId: btn.dataset.editVisit }))
+  );
+  container.querySelectorAll('[data-edit-patient]').forEach((btn) =>
+    btn.addEventListener('click', () => openPatientFormModal(btn.dataset.editPatient))
   );
   container.querySelectorAll('[data-open-patient]').forEach((btn) =>
     btn.addEventListener('click', () => openPatientHistoryModal(btn.dataset.openPatient))
@@ -1123,20 +1191,65 @@ function renderConsultation(container) {
   if (!draft.patientId && !draft.showQuickPatient && patients.length > 0) {
     draft.patientId = patients[0].id;
   }
+  const isEditing = Boolean(draft.editingVisitId);
+  const editingPatient = isEditing ? getPatientById(draft.patientId) : null;
 
   container.innerHTML = `
+    ${
+      isEditing
+        ? `
+          <div class="card" style="margin-bottom:16px;border-color:var(--primary);background:#f0fdfa;">
+            <div class="card-body" style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 16px;">
+              <div>
+                <strong>Editing Existing Consultation</strong>
+                <div style="font-size:12.5px;color:var(--text-muted);">
+                  Changes to vitals, medicines, tests, or next appointment will update this record and sync to the Patient Portal.
+                </div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="cancelEditVisitBannerBtn">Cancel Edit</button>
+            </div>
+          </div>
+        `
+        : ''
+    }
     <div class="consult-layout">
       <div>
         <div class="card">
           <div class="card-header">
             <h2 class="card-title"><span class="step-num">1</span> Patient Details</h2>
-            <button type="button" class="btn btn-secondary btn-sm" id="toggleQuickPatientBtn">
-              ${draft.showQuickPatient ? 'Select Existing Patient' : '+ Quick Add New Patient'}
-            </button>
+            ${
+              isEditing
+                ? `<span class="badge badge-teal">Locked to Visit Patient</span>`
+                : `<button type="button" class="btn btn-secondary btn-sm" id="toggleQuickPatientBtn">
+                    ${draft.showQuickPatient ? 'Select Existing Patient' : '+ Quick Add New Patient'}
+                  </button>`
+            }
           </div>
           <div class="card-body">
             ${
-              draft.showQuickPatient
+              isEditing
+                ? `
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+                    <div>
+                      <strong>${escapeHtml(editingPatient ? editingPatient.fullName : 'Unknown Patient')}</strong>
+                      <div style="font-size:12.5px;color:var(--text-muted);">
+                        ${
+                          editingPatient
+                            ? `${escapeHtml(editingPatient.age)}y · ${escapeHtml(editingPatient.gender)} · ${escapeHtml(editingPatient.phone)}${
+                                editingPatient.email ? ` · ${escapeHtml(editingPatient.email)}` : ''
+                              }`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                    ${
+                      editingPatient
+                        ? `<button type="button" class="btn btn-secondary btn-sm" id="editConsultPatientBtn">Edit Patient Info</button>`
+                        : ''
+                    }
+                  </div>
+                `
+                : draft.showQuickPatient
                 ? `
                   <div class="form-grid-3">
                     <div class="field">
@@ -1312,9 +1425,11 @@ function renderConsultation(container) {
         </div>
 
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
-          <button type="button" class="btn btn-secondary" id="resetDraftBtn">Clear Form</button>
+          <button type="button" class="btn btn-secondary" id="resetDraftBtn">
+            ${isEditing ? 'Cancel Edit' : 'Clear Form'}
+          </button>
           <button type="button" class="btn btn-primary" id="saveConsultBtn" ${draft.saving || draft.uploadingRx ? 'disabled' : ''}>
-            ${draft.saving ? 'Saving...' : 'Save Consultation & Generate Rx'}
+            ${draft.saving ? 'Saving...' : isEditing ? 'Update Consultation & View Rx' : 'Save Consultation & Generate Rx'}
           </button>
         </div>
       </div>
@@ -1337,9 +1452,18 @@ function renderConsultation(container) {
 }
 
 function bindConsultationEvents(container) {
-  container.querySelector('#toggleQuickPatientBtn').addEventListener('click', () => {
+  container.querySelector('#toggleQuickPatientBtn')?.addEventListener('click', () => {
     draft.showQuickPatient = !draft.showQuickPatient;
     renderConsultation(container);
+  });
+
+  container.querySelector('#cancelEditVisitBannerBtn')?.addEventListener('click', () => {
+    draft = createEmptyDraft();
+    navigate('visits');
+  });
+
+  container.querySelector('#editConsultPatientBtn')?.addEventListener('click', () => {
+    if (draft.patientId) openPatientFormModal(draft.patientId);
   });
 
   const patSelect = container.querySelector('#consultPatientSelect');
@@ -1518,6 +1642,11 @@ function bindConsultationEvents(container) {
   });
 
   container.querySelector('#resetDraftBtn').addEventListener('click', () => {
+    if (draft.editingVisitId) {
+      draft = createEmptyDraft();
+      navigate('visits');
+      return;
+    }
     draft = createEmptyDraft(draft.patientId);
     renderConsultation(container);
     showToast('Consultation form cleared');
@@ -1822,9 +1951,9 @@ async function saveDraftConsultation(container) {
       }));
 
     const nextApptIso = draft.nextAppointmentAt ? new Date(draft.nextAppointmentAt).toISOString() : '';
+    const wasEditingId = draft.editingVisitId;
 
-    const visit = await createVisit({
-      patientId: targetPatientId,
+    const visitPayload = {
       disease: draft.disease,
       symptoms: draft.symptoms,
       vitals: draft.vitals,
@@ -1834,11 +1963,20 @@ async function saveDraftConsultation(container) {
       uploadedRxId: draft.uploadedRx ? draft.uploadedRx.id : null,
       tests: cleanTests,
       medicines: cleanMeds,
-    });
+    };
+
+    const visit = wasEditingId
+      ? await updateVisit(wasEditingId, visitPayload)
+      : await createVisit({ patientId: targetPatientId, ...visitPayload });
 
     draft = createEmptyDraft(targetPatientId);
-    showToast('Consultation saved to database!');
-    renderConsultation(container);
+    showToast(wasEditingId ? 'Consultation updated in database!' : 'Consultation saved to database!');
+    if (wasEditingId) {
+      currentView = 'visits';
+      render();
+    } else {
+      renderConsultation(container);
+    }
     openVisitRxModal(visit.id);
   } catch (err) {
     draft.saving = false;
@@ -1893,6 +2031,11 @@ function renderPatients(container) {
                           <td>
                             ${escapeHtml(p.phone)}
                             ${p.email ? `<div style="font-size:12px;color:var(--text-muted);">${escapeHtml(p.email)}</div>` : ''}
+                            ${
+                              p.patientAccountId
+                                ? `<span class="badge badge-green" style="margin-top:4px;">Portal Linked</span>`
+                                : `<span class="badge badge-slate" style="margin-top:4px;">Not Linked</span>`
+                            }
                           </td>
                           <td>
                             <span class="badge badge-slate">${escapeHtml(p.bloodGroup)}</span>
@@ -1905,7 +2048,8 @@ function renderPatients(container) {
                             </div>
                           </td>
                           <td>
-                            <div style="display:flex;gap:6px;">
+                            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                              <button class="btn btn-secondary btn-sm" data-edit-patient="${escapeHtml(p.id)}">Edit</button>
                               <button class="btn btn-secondary btn-sm" data-open-patient="${escapeHtml(p.id)}">History</button>
                               <button class="btn btn-primary btn-sm" data-consult-patient="${escapeHtml(p.id)}">+ Consult</button>
                             </div>
@@ -1921,7 +2065,10 @@ function renderPatients(container) {
     </div>
   `;
 
-  container.querySelector('#addPatientViewBtn').addEventListener('click', openAddPatientModal);
+  container.querySelector('#addPatientViewBtn').addEventListener('click', () => openPatientFormModal());
+  container.querySelectorAll('[data-edit-patient]').forEach((btn) =>
+    btn.addEventListener('click', () => openPatientFormModal(btn.dataset.editPatient))
+  );
   container.querySelectorAll('[data-open-patient]').forEach((btn) =>
     btn.addEventListener('click', () => openPatientHistoryModal(btn.dataset.openPatient))
   );
@@ -2038,7 +2185,14 @@ function renderVisits(container) {
                           <td>
                             <div style="display:flex;flex-direction:column;gap:5px;">
                               <button class="btn btn-primary btn-sm" data-open-visit="${escapeHtml(v.id)}">Print / View Rx</button>
-                              <button class="btn btn-secondary btn-sm" data-copy-visit="${escapeHtml(v.id)}">Copy WhatsApp</button>
+                              <div style="display:flex;gap:5px;">
+                                <button class="btn btn-secondary btn-sm" style="flex:1;" data-edit-visit="${escapeHtml(v.id)}">Edit</button>
+                                <button class="btn btn-secondary btn-sm" style="flex:1;" data-reschedule-visit="${escapeHtml(v.id)}">Reschedule</button>
+                              </div>
+                              <div style="display:flex;gap:5px;">
+                                <button class="btn btn-secondary btn-sm" style="flex:1;" data-copy-visit="${escapeHtml(v.id)}">Copy WhatsApp</button>
+                                <button class="btn btn-danger btn-sm" data-delete-visit="${escapeHtml(v.id)}">Delete</button>
+                              </div>
                             </div>
                           </td>
                         </tr>
@@ -2060,6 +2214,15 @@ function renderVisits(container) {
   );
   container.querySelectorAll('[data-open-visit]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-edit-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => navigate('consultation', { editVisitId: btn.dataset.editVisit }))
+  );
+  container.querySelectorAll('[data-reschedule-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => openRescheduleVisitModal(btn.dataset.rescheduleVisit))
+  );
+  container.querySelectorAll('[data-delete-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => confirmDeleteVisit(btn.dataset.deleteVisit))
   );
   container.querySelectorAll('[data-copy-visit]').forEach((btn) =>
     btn.addEventListener('click', () => copyVisitSummary(btn.dataset.copyVisit))
@@ -2291,77 +2454,196 @@ function closeModal() {
   root.innerHTML = '';
 }
 
-function openAddPatientModal() {
+function openPatientFormModal(patientId = null) {
+  const existing = patientId ? getPatientById(patientId) : null;
+  const isEdit = Boolean(existing);
+  const genders = ['Female', 'Male', 'Other'];
+  const bloodGroups = ['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'Unknown'];
+  const currentGender = existing?.gender || 'Female';
+  const currentBlood = existing?.bloodGroup || 'O+';
+
   openModal(`
     <div class="modal-card" style="max-width:560px;">
       <div class="modal-header">
-        <strong>Register New Patient</strong>
+        <strong>${isEdit ? `Edit Patient: ${escapeHtml(existing.fullName)}` : 'Register New Patient'}</strong>
         <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
       </div>
       <div class="modal-body">
-        <form id="addPatientModalForm" class="form-grid">
+        ${
+          isEdit
+            ? `<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:12px;">
+                Updating the phone number or email automatically links or refreshes this patient's Patient Portal access.
+              </div>`
+            : ''
+        }
+        <form id="patientModalForm" class="form-grid">
           <div class="field span-2">
             <label for="mpName">Full Name *</label>
-            <input id="mpName" type="text" required placeholder="e.g., Meera Krishnan" />
+            <input id="mpName" type="text" required placeholder="e.g., Meera Krishnan" value="${escapeHtml(existing?.fullName || '')}" />
           </div>
           <div class="field">
             <label for="mpAge">Age *</label>
-            <input id="mpAge" type="number" min="0" max="120" required placeholder="32" />
+            <input id="mpAge" type="number" min="0" max="120" required placeholder="32" value="${escapeHtml(existing ? String(existing.age) : '')}" />
           </div>
           <div class="field">
             <label for="mpGender">Gender</label>
             <select id="mpGender">
-              <option>Female</option>
-              <option>Male</option>
-              <option>Other</option>
+              ${genders.map((g) => `<option ${currentGender === g ? 'selected' : ''}>${g}</option>`).join('')}
             </select>
           </div>
           <div class="field">
             <label for="mpPhone">Phone *</label>
-            <input id="mpPhone" type="tel" required placeholder="+91 98..." />
+            <input id="mpPhone" type="tel" required placeholder="+91 98..." value="${escapeHtml(existing?.phone || '')}" />
           </div>
           <div class="field">
-            <label for="mpEmail">Patient Email (Optional)</label>
-            <input id="mpEmail" type="email" placeholder="meera@example.com" />
+            <label for="mpEmail">Patient Email (For Portal Link)</label>
+            <input id="mpEmail" type="email" placeholder="meera@example.com" value="${escapeHtml(existing?.email || '')}" />
           </div>
           <div class="field">
             <label for="mpBlood">Blood Group</label>
             <select id="mpBlood">
-              <option>O+</option><option>O-</option><option>A+</option><option>A-</option>
-              <option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>Unknown</option>
+              ${bloodGroups.map((bg) => `<option ${currentBlood === bg ? 'selected' : ''}>${bg}</option>`).join('')}
             </select>
           </div>
           <div class="field">
             <label for="mpAllergies">Known Allergies</label>
-            <input id="mpAllergies" type="text" placeholder="e.g., Sulfa drugs, None known" />
+            <input id="mpAllergies" type="text" placeholder="e.g., Sulfa drugs, None known" value="${escapeHtml(existing?.allergies || '')}" />
           </div>
-          <div class="span-2" style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
-            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
-            <button type="submit" class="btn btn-primary">Save Patient</button>
+          <div class="span-2" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;">
+            <div>
+              ${isEdit ? `<button type="button" class="btn btn-danger btn-sm" id="deletePatientModalBtn">Delete Patient</button>` : ''}
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+              <button type="submit" class="btn btn-primary">${isEdit ? 'Save Changes' : 'Save Patient'}</button>
+            </div>
           </div>
         </form>
       </div>
     </div>
   `);
 
-  document.getElementById('addPatientModalForm').addEventListener('submit', async (e) => {
+  document.getElementById('patientModalForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const payload = {
+      fullName: document.getElementById('mpName').value,
+      age: document.getElementById('mpAge').value,
+      gender: document.getElementById('mpGender').value,
+      phone: document.getElementById('mpPhone').value,
+      email: document.getElementById('mpEmail').value,
+      bloodGroup: document.getElementById('mpBlood').value,
+      allergies: document.getElementById('mpAllergies').value,
+    };
     try {
-      const p = await createPatient({
-        fullName: document.getElementById('mpName').value,
-        age: document.getElementById('mpAge').value,
-        gender: document.getElementById('mpGender').value,
-        phone: document.getElementById('mpPhone').value,
-        email: document.getElementById('mpEmail').value,
-        bloodGroup: document.getElementById('mpBlood').value,
-        allergies: document.getElementById('mpAllergies').value,
-      });
-      closeModal();
-      showToast(`Patient ${p.fullName} saved`);
+      if (isEdit) {
+        const updated = await updatePatient(existing.id, payload);
+        closeModal();
+        showToast(
+          updated.patientAccountId
+            ? `Updated ${updated.fullName} (linked to Patient Portal)`
+            : `Updated ${updated.fullName}`
+        );
+      } else {
+        const p = await createPatient(payload);
+        closeModal();
+        showToast(`Patient ${p.fullName} saved`);
+      }
     } catch (err) {
       showToast(err.message);
     }
   });
+
+  document.getElementById('deletePatientModalBtn')?.addEventListener('click', async () => {
+    if (!window.confirm(`Delete ${existing.fullName} and all of their consultations from this clinic?`)) {
+      return;
+    }
+    try {
+      await deletePatient(existing.id);
+      if (draft.patientId === existing.id) {
+        draft = createEmptyDraft();
+      }
+      closeModal();
+      showToast(`Deleted patient ${existing.fullName}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+function openRescheduleVisitModal(visitId) {
+  const visit = getClinicVisits().find((v) => v.id === visitId);
+  if (!visit) return;
+  const patient = getPatientById(visit.patientId);
+
+  openModal(`
+    <div class="modal-card" style="max-width:500px;">
+      <div class="modal-header">
+        <strong>Reschedule Next Appointment</strong>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body">
+        <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);">
+          <strong>${escapeHtml(patient ? patient.fullName : 'Patient')}</strong> · ${escapeHtml(visit.disease)}
+        </div>
+        <form id="rescheduleVisitForm" class="form-grid" style="grid-template-columns:1fr;">
+          <div class="field">
+            <label for="rsApptAt">Next Appointment Date &amp; Time</label>
+            <input id="rsApptAt" type="datetime-local" value="${escapeHtml(toLocalDateTimeInputValue(visit.nextAppointmentAt))}" />
+          </div>
+          <div class="field">
+            <label for="rsApptNotes">Appointment Purpose / Note</label>
+            <input id="rsApptNotes" type="text" placeholder="e.g., Review lab reports" value="${escapeHtml(visit.nextAppointmentNotes || '')}" />
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;">
+            <button type="button" class="btn btn-secondary btn-sm" id="clearApptBtn">Clear Appointment</button>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+              <button type="submit" class="btn btn-primary">Save Appointment</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('clearApptBtn').addEventListener('click', async () => {
+    try {
+      await updateVisit(visit.id, { nextAppointmentAt: '', nextAppointmentNotes: '' });
+      closeModal();
+      showToast('Follow-up appointment cleared');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById('rescheduleVisitForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawDate = document.getElementById('rsApptAt').value;
+    const nextAppointmentAt = rawDate ? new Date(rawDate).toISOString() : '';
+    const nextAppointmentNotes = document.getElementById('rsApptNotes').value.trim();
+    try {
+      await updateVisit(visit.id, { nextAppointmentAt, nextAppointmentNotes });
+      closeModal();
+      showToast(nextAppointmentAt ? 'Appointment rescheduled!' : 'Follow-up appointment cleared');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+async function confirmDeleteVisit(visitId) {
+  const visit = getClinicVisits().find((v) => v.id === visitId);
+  if (!visit) return;
+  if (!window.confirm(`Delete consultation "${visit.disease}" (${formatDate(visit.visitDate)})?`)) {
+    return;
+  }
+  try {
+    await deleteVisit(visit.id);
+    closeModal();
+    showToast('Consultation deleted');
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 function openPatientHistoryModal(patientId) {
@@ -2375,17 +2657,23 @@ function openPatientHistoryModal(patientId) {
         <div>
           <strong>${escapeHtml(patient.fullName)}</strong>
           <span style="font-size:12.5px;color:var(--text-muted);margin-left:8px;">
-            ${escapeHtml(patient.age)}y · ${escapeHtml(patient.gender)} · ${escapeHtml(patient.phone)} · Blood: ${escapeHtml(patient.bloodGroup)}
+            ${escapeHtml(patient.age)}y · ${escapeHtml(patient.gender)} · ${escapeHtml(patient.phone)}${
+              patient.email ? ` · ${escapeHtml(patient.email)}` : ''
+            } · Blood: ${escapeHtml(patient.bloodGroup)}
           </span>
         </div>
-        <div style="display:flex;gap:8px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-secondary btn-sm" id="modalEditPatientBtn">Edit Patient</button>
           <button class="btn btn-primary btn-sm" id="modalStartConsultBtn">+ New Consultation</button>
           <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
         </div>
       </div>
       <div class="modal-body">
-        <div style="margin-bottom:14px;font-size:13px;">
-          <strong>Known Allergies:</strong> <span class="badge badge-red">${escapeHtml(patient.allergies)}</span>
+        <div style="margin-bottom:14px;font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <span><strong>Known Allergies:</strong> <span class="badge badge-red">${escapeHtml(patient.allergies)}</span></span>
+          <span class="badge ${patient.patientAccountId ? 'badge-green' : 'badge-slate'}">
+            ${patient.patientAccountId ? 'Patient Portal Linked' : 'Not Linked to Patient Portal'}
+          </span>
         </div>
         ${
           visits.length === 0
@@ -2394,12 +2682,16 @@ function openPatientHistoryModal(patientId) {
                 .map(
                   (v) => `
                   <div style="border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;background:var(--surface-alt);">
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
                       <div>
                         <strong style="font-size:15px;">${escapeHtml(v.disease)}</strong>
                         <div style="font-size:12px;color:var(--text-muted);">${formatDateTime(v.visitDate)}</div>
                       </div>
-                      <button class="btn btn-secondary btn-sm" data-modal-rx="${escapeHtml(v.id)}">Print / View Rx</button>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        <button class="btn btn-secondary btn-sm" data-modal-edit-visit="${escapeHtml(v.id)}">Edit</button>
+                        <button class="btn btn-secondary btn-sm" data-modal-reschedule="${escapeHtml(v.id)}">Reschedule</button>
+                        <button class="btn btn-secondary btn-sm" data-modal-rx="${escapeHtml(v.id)}">Print / View Rx</button>
+                      </div>
                     </div>
                     ${v.symptoms ? `<div style="font-size:13px;margin-top:8px;"><strong>Symptoms:</strong> ${escapeHtml(v.symptoms)}</div>` : ''}
                     ${
@@ -2435,10 +2727,22 @@ function openPatientHistoryModal(patientId) {
     </div>
   `);
 
+  document.getElementById('modalEditPatientBtn').addEventListener('click', () => {
+    openPatientFormModal(patient.id);
+  });
   document.getElementById('modalStartConsultBtn').addEventListener('click', () => {
     closeModal();
     navigate('consultation', { patientId: patient.id });
   });
+  document.querySelectorAll('[data-modal-edit-visit]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      closeModal();
+      navigate('consultation', { editVisitId: btn.dataset.modalEditVisit });
+    })
+  );
+  document.querySelectorAll('[data-modal-reschedule]').forEach((btn) =>
+    btn.addEventListener('click', () => openRescheduleVisitModal(btn.dataset.modalReschedule))
+  );
   document.querySelectorAll('[data-modal-rx]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.modalRx))
   );

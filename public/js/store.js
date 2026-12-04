@@ -273,6 +273,31 @@ export async function createPatient(payload) {
   return data.patient;
 }
 
+export async function updatePatient(patientId, payload) {
+  const data = await apiRequest(`/api/patients/${encodeURIComponent(patientId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  state = {
+    ...state,
+    patients: state.patients.map((p) => (p.id === patientId ? data.patient : p)),
+  };
+  notify();
+  return data.patient;
+}
+
+export async function deletePatient(patientId) {
+  await apiRequest(`/api/patients/${encodeURIComponent(patientId)}`, {
+    method: 'DELETE',
+  });
+  state = {
+    ...state,
+    patients: state.patients.filter((p) => p.id !== patientId),
+    visits: state.visits.filter((v) => v.patientId !== patientId),
+  };
+  notify();
+}
+
 export async function uploadPrescriptionFile(filePayload) {
   const data = await apiRequest('/api/uploads', {
     method: 'POST',
@@ -292,6 +317,30 @@ export async function createVisit(payload) {
   };
   notify();
   return data.visit;
+}
+
+export async function updateVisit(visitId, payload) {
+  const data = await apiRequest(`/api/visits/${encodeURIComponent(visitId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  state = {
+    ...state,
+    visits: state.visits.map((v) => (v.id === visitId ? data.visit : v)),
+  };
+  notify();
+  return data.visit;
+}
+
+export async function deleteVisit(visitId) {
+  await apiRequest(`/api/visits/${encodeURIComponent(visitId)}`, {
+    method: 'DELETE',
+  });
+  state = {
+    ...state,
+    visits: state.visits.filter((v) => v.id !== visitId),
+  };
+  notify();
 }
 
 export async function toggleVisitTestStatus(visitId, testId) {

@@ -65,6 +65,51 @@ function readJsonBody(req) {
   });
 }
 
+function normalizeVitals(raw) {
+  const v = raw && typeof raw === 'object' ? raw : {};
+  return {
+    bp: String(v.bp || '').trim(),
+    temp: String(v.temp || '').trim(),
+    pulse: String(v.pulse || '').trim(),
+    spo2: String(v.spo2 || '').trim(),
+  };
+}
+
+function insertVisitTests(db, clinicId, visitId, tests) {
+  const stmt = db.prepare(`
+    INSERT INTO visit_tests (id, clinic_id, visit_id, test_name, instructions, status)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  for (const t of tests) {
+    const testName = String(t?.name || '').trim();
+    if (!testName) continue;
+    const status = t.status === 'Completed' ? 'Completed' : 'Ordered';
+    stmt.run(uid('tst'), clinicId, visitId, testName, String(t.instructions || '').trim(), status);
+  }
+}
+
+function insertVisitMedicines(db, clinicId, visitId, medicines) {
+  const stmt = db.prepare(`
+    INSERT INTO visit_medicines (id, clinic_id, visit_id, medicine_name, dosage, frequency, how_to_take, duration, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const m of medicines) {
+    const medName = String(m?.name || '').trim();
+    if (!medName) continue;
+    stmt.run(
+      uid('med'),
+      clinicId,
+      visitId,
+      medName,
+      String(m.dosage || '1 Dose').trim(),
+      String(m.frequency || '').trim(),
+      String(m.howToTake || '').trim(),
+      String(m.duration || '').trim(),
+      String(m.notes || '').trim()
+    );
+  }
+}
+
 function mapPatient(row) {
   return {
     id: row.id,
@@ -622,6 +667,61 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 201, { patient: mapPatient(row) });
     }
 
+    const patientMatch = pathname.match(/^\/api\/patients\/([^/]+)$/);
+    if (patientMatch && (method === 'PATCH' || method === 'DELETE')) {
+      const patientId = decodeURIComponent(patientMatch[1]);
+      const existing = db
+        .prepare('SELECT * FROM patients WHERE id = ? AND clinic_id = ?')
+        .get(patientId, clinicId);
+      if (!existing) {
+        return sendJson(res, 404, { error: 'Patient not found in your clinic workspace.' });
+      }
+
+      if (method === 'DELETE') {
+        db.prepare('DELETE FROM patients WHERE id = ? AND clinic_id = ?').run(patientId, clinicId);
+        return sendJson(res, 200, { ok: true, id: patientId });
+      }
+
+      const body = await readJsonBody(req);
+      const fullName =
+        body.fullName !== undefined ? String(body.fullName || '').trim() : existing.full_name;
+      const phone = body.phone !== undefined ? String(body.phone || '').trim() : existing.phone;
+      if (!fullName || !phone) {
+        return sendJson(res, 400, { error: 'Patient full name and phone number are required.' });
+      }
+
+      const email =
+        body.email !== undefined ? String(body.email || '').trim().toLowerCase() : existing.email;
+      const age =
+        body.age !== undefined
+          ? Math.max(0, Math.min(130, Number(body.age) || 0))
+          : existing.age;
+      const gender =
+        body.gender !== undefined && ['Male', 'Female', 'Other'].includes(body.gender)
+          ? body.gender
+          : existing.gender;
+      const bloodGroup =
+        body.bloodGroup !== undefined
+          ? String(body.bloodGroup || 'Unknown').trim() || 'Unknown'
+          : existing.blood_group;
+      const allergies =
+        body.allergies !== undefined
+          ? String(body.allergies || 'None known').trim() || 'None known'
+          : existing.allergies;
+      const matchedAccountId = findMatchingPatientAccount(db, { phone, email });
+
+      db.prepare(`
+        UPDATE patients
+        SET full_name = ?, age = ?, gender = ?, phone = ?, email = ?, blood_group = ?, allergies = ?, patient_account_id = ?
+        WHERE id = ? AND clinic_id = ?
+      `).run(fullName, age, gender, phone, email, bloodGroup, allergies, matchedAccountId, patientId, clinicId);
+
+      const updated = db
+        .prepare('SELECT * FROM patients WHERE id = ? AND clinic_id = ?')
+        .get(patientId, clinicId);
+      return sendJson(res, 200, { patient: mapPatient(updated) });
+    }
+
     if (pathname === '/api/visits' && method === 'GET') {
       const visitRows = db
         .prepare('SELECT * FROM visits WHERE clinic_id = ? ORDER BY visit_date DESC')
@@ -658,7 +758,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       const visitId = uid('vis');
       const now = new Date().toISOString();
-      const vitals = body.vitals && typeof body.vitals === 'object' ? body.vitals : {};
+      const vitals = normalizeVitals(body.vitals);
       const tests = Array.isArray(body.tests) ? body.tests : [];
       const medicines = Array.isArray(body.medicines) ? body.medicines : [];
       const nextAppointmentAt = String(body.nextAppointmentAt || '').trim();
@@ -680,12 +780,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           now,
           disease,
           String(body.symptoms || '').trim(),
-          JSON.stringify({
-            bp: String(vitals.bp || '').trim(),
-            temp: String(vitals.temp || '').trim(),
-            pulse: String(vitals.pulse || '').trim(),
-            spo2: String(vitals.spo2 || '').trim(),
-          }),
+          JSON.stringify(vitals),
           String(body.notes || '').trim(),
           nextAppointmentAt,
           nextAppointmentNotes,
@@ -693,36 +788,8 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           now
         );
 
-        const insertTest = db.prepare(`
-          INSERT INTO visit_tests (id, clinic_id, visit_id, test_name, instructions, status)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `);
-        for (const t of tests) {
-          const testName = String(t?.name || '').trim();
-          if (!testName) continue;
-          const status = t.status === 'Completed' ? 'Completed' : 'Ordered';
-          insertTest.run(uid('tst'), clinicId, visitId, testName, String(t.instructions || '').trim(), status);
-        }
-
-        const insertMed = db.prepare(`
-          INSERT INTO visit_medicines (id, clinic_id, visit_id, medicine_name, dosage, frequency, how_to_take, duration, notes)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const m of medicines) {
-          const medName = String(m?.name || '').trim();
-          if (!medName) continue;
-          insertMed.run(
-            uid('med'),
-            clinicId,
-            visitId,
-            medName,
-            String(m.dosage || '1 Dose').trim(),
-            String(m.frequency || '').trim(),
-            String(m.howToTake || '').trim(),
-            String(m.duration || '').trim(),
-            String(m.notes || '').trim()
-          );
-        }
+        insertVisitTests(db, clinicId, visitId, tests);
+        insertVisitMedicines(db, clinicId, visitId, medicines);
 
         db.exec('COMMIT');
       } catch (err) {
@@ -733,6 +800,100 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const savedRow = db.prepare('SELECT * FROM visits WHERE id = ? AND clinic_id = ?').get(visitId, clinicId);
       const [visit] = hydrateVisits(db, clinicId, [savedRow]);
       return sendJson(res, 201, { visit });
+    }
+
+    const visitMatch = pathname.match(/^\/api\/visits\/([^/]+)$/);
+    if (visitMatch && (method === 'PATCH' || method === 'DELETE')) {
+      const visitId = decodeURIComponent(visitMatch[1]);
+      const existing = db
+        .prepare('SELECT * FROM visits WHERE id = ? AND clinic_id = ?')
+        .get(visitId, clinicId);
+      if (!existing) {
+        return sendJson(res, 404, { error: 'Consultation visit not found in your clinic workspace.' });
+      }
+
+      if (method === 'DELETE') {
+        db.prepare('DELETE FROM visits WHERE id = ? AND clinic_id = ?').run(visitId, clinicId);
+        return sendJson(res, 200, { ok: true, id: visitId });
+      }
+
+      const body = await readJsonBody(req);
+      const disease =
+        body.disease !== undefined ? String(body.disease || '').trim() : existing.disease;
+      if (!disease) {
+        return sendJson(res, 400, { error: 'Disease/diagnosis cannot be empty.' });
+      }
+
+      const symptoms =
+        body.symptoms !== undefined ? String(body.symptoms || '').trim() : existing.symptoms;
+      const notes = body.notes !== undefined ? String(body.notes || '').trim() : existing.notes;
+      const nextAppointmentAt =
+        body.nextAppointmentAt !== undefined
+          ? String(body.nextAppointmentAt || '').trim()
+          : existing.next_appointment_at;
+      const nextAppointmentNotes =
+        body.nextAppointmentNotes !== undefined
+          ? String(body.nextAppointmentNotes || '').trim()
+          : existing.next_appointment_notes;
+
+      let vitalsJson = existing.vitals_json;
+      if (body.vitals !== undefined) {
+        vitalsJson = JSON.stringify(normalizeVitals(body.vitals));
+      }
+
+      let uploadedRxId = existing.uploaded_rx_id;
+      if (body.uploadedRxId !== undefined) {
+        if (!body.uploadedRxId) {
+          uploadedRxId = null;
+        } else {
+          const fileRow = db
+            .prepare('SELECT id FROM uploaded_files WHERE id = ? AND clinic_id = ?')
+            .get(String(body.uploadedRxId), clinicId);
+          if (!fileRow) {
+            return sendJson(res, 404, { error: 'Uploaded prescription file not found in your clinic.' });
+          }
+          uploadedRxId = fileRow.id;
+        }
+      }
+
+      db.exec('BEGIN');
+      try {
+        db.prepare(`
+          UPDATE visits
+          SET disease = ?, symptoms = ?, vitals_json = ?, notes = ?,
+              next_appointment_at = ?, next_appointment_notes = ?, uploaded_rx_id = ?
+          WHERE id = ? AND clinic_id = ?
+        `).run(
+          disease,
+          symptoms,
+          vitalsJson,
+          notes,
+          nextAppointmentAt,
+          nextAppointmentNotes,
+          uploadedRxId,
+          visitId,
+          clinicId
+        );
+
+        if (Array.isArray(body.tests)) {
+          db.prepare('DELETE FROM visit_tests WHERE visit_id = ? AND clinic_id = ?').run(visitId, clinicId);
+          insertVisitTests(db, clinicId, visitId, body.tests);
+        }
+
+        if (Array.isArray(body.medicines)) {
+          db.prepare('DELETE FROM visit_medicines WHERE visit_id = ? AND clinic_id = ?').run(visitId, clinicId);
+          insertVisitMedicines(db, clinicId, visitId, body.medicines);
+        }
+
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const updatedRow = db.prepare('SELECT * FROM visits WHERE id = ? AND clinic_id = ?').get(visitId, clinicId);
+      const [visit] = hydrateVisits(db, clinicId, [updatedRow]);
+      return sendJson(res, 200, { visit });
     }
 
     const testMatch = pathname.match(/^\/api\/visits\/([^/]+)\/tests\/([^/]+)$/);
