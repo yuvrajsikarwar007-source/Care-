@@ -317,7 +317,78 @@ function findOrCreateClinicPatientForAccount(db, clinicId, acc) {
   return db.prepare('SELECT * FROM patients WHERE id = ?').get(id);
 }
 
-function mapPatient(row) {
+const REPORT_CATEGORIES = new Set([
+  'Lab Report',
+  'Prior Prescription',
+  'Imaging / Scan',
+  'Discharge Summary',
+  'Other',
+]);
+
+function saveUploadedBase64File({ uploadsDir, subdir, prefix, name, type, dataUrl }) {
+  const originalName = path.basename(String(name || 'document').trim()) || 'document';
+  const mimeType = String(type || '').trim();
+
+  if (!ALLOWED_UPLOAD_TYPES.has(mimeType)) {
+    throw Object.assign(new Error('Unsupported file type. Upload PNG, JPG, WEBP, or PDF.'), { status: 400 });
+  }
+
+  const rawData = String(dataUrl || '');
+  const base64Part = rawData.includes(',') ? rawData.split(',')[1] : rawData;
+  if (!base64Part) {
+    throw Object.assign(new Error('Missing file payload.'), { status: 400 });
+  }
+
+  const fileBuffer = Buffer.from(base64Part, 'base64');
+  if (fileBuffer.length === 0 || fileBuffer.length > MAX_UPLOAD_BYTES) {
+    throw Object.assign(new Error('File must be between 1 byte and 8 MB.'), { status: 400 });
+  }
+
+  const extMap = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/webp': '.webp',
+    'application/pdf': '.pdf',
+  };
+  const fileId = uid(prefix);
+  const targetDir = path.join(uploadsDir, subdir);
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const storedFilename = `${fileId}${extMap[mimeType] || ''}`;
+  const relPath = path.join(subdir, storedFilename);
+  const absPath = path.join(uploadsDir, relPath);
+  fs.writeFileSync(absPath, fileBuffer);
+
+  return {
+    fileId,
+    originalName,
+    mimeType,
+    sizeBytes: fileBuffer.length,
+    relPath,
+  };
+}
+
+function getReportsForPatientAccount(db, patientAccountId, urlBase = '/api/patient-reports') {
+  if (!patientAccountId) return [];
+  return db
+    .prepare('SELECT * FROM patient_reports WHERE patient_account_id = ? ORDER BY created_at DESC')
+    .all(patientAccountId)
+    .map((r) => ({
+      id: r.id,
+      patientAccountId: r.patient_account_id,
+      title: r.title,
+      category: r.category,
+      reportDate: r.report_date || '',
+      notes: r.notes || '',
+      name: r.original_name,
+      type: r.mime_type,
+      size: r.size_bytes,
+      url: `${urlBase}/${r.id}`,
+      createdAt: r.created_at,
+    }));
+}
+
+function mapPatient(row, db = null, reportBase = '/api/patient-reports') {
   return {
     id: row.id,
     clinicId: row.clinic_id,
@@ -329,6 +400,10 @@ function mapPatient(row) {
     bloodGroup: row.blood_group,
     allergies: row.allergies,
     patientAccountId: row.patient_account_id || null,
+    pastReports:
+      db && row.patient_account_id
+        ? getReportsForPatientAccount(db, row.patient_account_id, reportBase)
+        : [],
     createdAt: row.created_at,
   };
 }
@@ -548,6 +623,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           .all(acc.id);
         const availableClinics = listAvailableClinics(db);
         const appointments = getPatientAppointments(db, acc.id, linkedPatients);
+        const pastReports = getReportsForPatientAccount(db, acc.id, '/api/patient/reports');
 
         if (linkedPatients.length === 0) {
           return sendJson(res, 200, {
@@ -558,6 +634,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
             upcomingAppointments: [],
             appointments,
             availableClinics,
+            pastReports,
           });
         }
 
@@ -601,12 +678,13 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
         return sendJson(res, 200, {
           patientAccount: acc,
-          linkedRecords: linkedPatients.map(mapPatient),
+          linkedRecords: linkedPatients.map((p) => mapPatient(p)),
           visits,
           doctorsMet: Array.from(doctorMap.values()),
           upcomingAppointments,
           appointments,
           availableClinics,
+          pastReports,
         });
       }
 
@@ -766,6 +844,79 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           takenAt,
           adherence: getVisitAdherenceRows(db, visitId, visitRow.clinic_id),
         });
+      }
+
+      if (pathname === '/api/patient/reports' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = saveUploadedBase64File({
+          uploadsDir,
+          subdir: path.join('patient_reports', acc.id),
+          prefix: 'prep',
+          name: body.name,
+          type: body.type,
+          dataUrl: body.dataUrl,
+        });
+        const title = String(body.title || saved.originalName).trim() || saved.originalName;
+        const category = REPORT_CATEGORIES.has(body.category) ? body.category : 'Lab Report';
+        const reportDate = String(body.reportDate || '').trim();
+        const notes = String(body.notes || '').trim();
+        const createdAt = new Date().toISOString();
+
+        db.prepare(`
+          INSERT INTO patient_reports (
+            id, patient_account_id, title, category, report_date, notes,
+            original_name, mime_type, size_bytes, storage_path, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          saved.fileId,
+          acc.id,
+          title,
+          category,
+          reportDate,
+          notes,
+          saved.originalName,
+          saved.mimeType,
+          saved.sizeBytes,
+          saved.relPath,
+          createdAt
+        );
+
+        return sendJson(res, 201, {
+          report: {
+            id: saved.fileId,
+            patientAccountId: acc.id,
+            title,
+            category,
+            reportDate,
+            notes,
+            name: saved.originalName,
+            type: saved.mimeType,
+            size: saved.sizeBytes,
+            url: `/api/patient/reports/${saved.fileId}`,
+            createdAt,
+          },
+        });
+      }
+
+      const patReportMatch = pathname.match(/^\/api\/patient\/reports\/([^/]+)$/);
+      if (patReportMatch && (method === 'GET' || method === 'DELETE')) {
+        const reportId = decodeURIComponent(patReportMatch[1]);
+        const row = db
+          .prepare('SELECT * FROM patient_reports WHERE id = ? AND patient_account_id = ?')
+          .get(reportId, acc.id);
+        if (!row) {
+          return sendJson(res, 404, { error: 'Past report not found.' });
+        }
+        if (method === 'DELETE') {
+          db.prepare('DELETE FROM patient_reports WHERE id = ? AND patient_account_id = ?').run(reportId, acc.id);
+          const absPath = path.resolve(uploadsDir, row.storage_path);
+          if (absPath.startsWith(path.resolve(uploadsDir)) && fs.existsSync(absPath)) {
+            fs.unlinkSync(absPath);
+          }
+          return sendJson(res, 200, { ok: true, id: reportId });
+        }
+        return serveFileFromDisk(res, row, uploadsDir);
       }
 
       const patUploadMatch = pathname.match(/^\/api\/patient\/uploads\/([^/]+)$/);
@@ -1015,7 +1166,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const rows = db
         .prepare('SELECT * FROM patients WHERE clinic_id = ? ORDER BY created_at DESC')
         .all(clinicId);
-      return sendJson(res, 200, { patients: rows.map(mapPatient) });
+      return sendJson(res, 200, { patients: rows.map((r) => mapPatient(r, db)) });
     }
 
     if (pathname === '/api/patients' && method === 'POST') {
@@ -1041,7 +1192,22 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       `).run(id, clinicId, fullName, age, gender, phone, email, bloodGroup, allergies, matchedAccountId, createdAt);
 
       const row = db.prepare('SELECT * FROM patients WHERE id = ? AND clinic_id = ?').get(id, clinicId);
-      return sendJson(res, 201, { patient: mapPatient(row) });
+      return sendJson(res, 201, { patient: mapPatient(row, db) });
+    }
+
+    const patReportsListMatch = pathname.match(/^\/api\/patients\/([^/]+)\/reports$/);
+    if (patReportsListMatch && method === 'GET') {
+      const patientId = decodeURIComponent(patReportsListMatch[1]);
+      const patientRow = db
+        .prepare('SELECT id, patient_account_id FROM patients WHERE id = ? AND clinic_id = ?')
+        .get(patientId, clinicId);
+      if (!patientRow) {
+        return sendJson(res, 404, { error: 'Patient not found in your clinic workspace.' });
+      }
+      const reports = patientRow.patient_account_id
+        ? getReportsForPatientAccount(db, patientRow.patient_account_id, '/api/patient-reports')
+        : [];
+      return sendJson(res, 200, { reports });
     }
 
     const patientMatch = pathname.match(/^\/api\/patients\/([^/]+)$/);
@@ -1096,7 +1262,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const updated = db
         .prepare('SELECT * FROM patients WHERE id = ? AND clinic_id = ?')
         .get(patientId, clinicId);
-      return sendJson(res, 200, { patient: mapPatient(updated) });
+      return sendJson(res, 200, { patient: mapPatient(updated, db) });
     }
 
     if (pathname === '/api/visits' && method === 'GET') {
@@ -1456,54 +1622,49 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
     if (pathname === '/api/uploads' && method === 'POST') {
       const body = await readJsonBody(req);
-      const originalName = path.basename(String(body.name || 'prescription').trim()) || 'prescription';
-      const mimeType = String(body.type || '').trim();
-      const dataUrl = String(body.dataUrl || '');
-
-      if (!ALLOWED_UPLOAD_TYPES.has(mimeType)) {
-        return sendJson(res, 400, { error: 'Unsupported file type. Upload PNG, JPG, WEBP, or PDF.' });
-      }
-
-      const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-      if (!base64Part) {
-        return sendJson(res, 400, { error: 'Missing file payload.' });
-      }
-
-      const fileBuffer = Buffer.from(base64Part, 'base64');
-      if (fileBuffer.length === 0 || fileBuffer.length > MAX_UPLOAD_BYTES) {
-        return sendJson(res, 400, { error: 'File must be between 1 byte and 8 MB.' });
-      }
-
-      const extMap = {
-        'image/png': '.png',
-        'image/jpeg': '.jpg',
-        'image/webp': '.webp',
-        'application/pdf': '.pdf',
-      };
-      const fileId = uid('rx');
-      const clinicDir = path.join(uploadsDir, clinicId);
-      fs.mkdirSync(clinicDir, { recursive: true });
-
-      const storedFilename = `${fileId}${extMap[mimeType] || ''}`;
-      const relPath = path.join(clinicId, storedFilename);
-      const absPath = path.join(uploadsDir, relPath);
-      fs.writeFileSync(absPath, fileBuffer);
+      const saved = saveUploadedBase64File({
+        uploadsDir,
+        subdir: clinicId,
+        prefix: 'rx',
+        name: body.name || 'prescription',
+        type: body.type,
+        dataUrl: body.dataUrl,
+      });
 
       const createdAt = new Date().toISOString();
       db.prepare(`
         INSERT INTO uploaded_files (id, clinic_id, original_name, mime_type, size_bytes, storage_path, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(fileId, clinicId, originalName, mimeType, fileBuffer.length, relPath, createdAt);
+      `).run(saved.fileId, clinicId, saved.originalName, saved.mimeType, saved.sizeBytes, saved.relPath, createdAt);
 
       return sendJson(res, 201, {
         file: {
-          id: fileId,
-          name: originalName,
-          type: mimeType,
-          size: fileBuffer.length,
-          url: `/api/uploads/${fileId}`,
+          id: saved.fileId,
+          name: saved.originalName,
+          type: saved.mimeType,
+          size: saved.sizeBytes,
+          url: `/api/uploads/${saved.fileId}`,
         },
       });
+    }
+
+    const docPatientReportMatch = pathname.match(/^\/api\/patient-reports\/([^/]+)$/);
+    if (docPatientReportMatch && method === 'GET') {
+      const reportId = decodeURIComponent(docPatientReportMatch[1]);
+      const row = db
+        .prepare(`
+          SELECT pr.*
+          FROM patient_reports pr
+          JOIN patients p ON p.patient_account_id = pr.patient_account_id
+          WHERE pr.id = ? AND p.clinic_id = ?
+          LIMIT 1
+        `)
+        .get(reportId, clinicId);
+
+      if (!row) {
+        return sendJson(res, 404, { error: 'Patient report not found.' });
+      }
+      return serveFileFromDisk(res, row, uploadsDir);
     }
 
     const uploadMatch = pathname.match(/^\/api\/uploads\/([^/]+)$/);

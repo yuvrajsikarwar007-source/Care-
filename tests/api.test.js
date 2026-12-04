@@ -947,3 +947,178 @@ test('Appointment Booking, Reschedule Requests & Today Queue Check-in', async ()
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Patient-Uploaded Past Reports: upload, doctor access, tenant isolation, and delete', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-reports-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = createDatabase(dbPath);
+
+  try {
+    const rohanLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'rohan@patient.demo', password: 'demo1234' },
+    });
+    assert.equal(rohanLogin.status, 200);
+    const rohanCookie = extractCookie(rohanLogin.headers, 'carepulse_patient_session');
+
+    const ananyaLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'ananya@patient.demo', password: 'demo1234' },
+    });
+    const ananyaCookie = extractCookie(ananyaLogin.headers, 'carepulse_patient_session');
+
+    const aaravLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'aarav@citycare.demo', password: 'demo1234' },
+    });
+    const aaravCookie = extractCookie(aaravLogin.headers, 'carepulse_session');
+
+    const priyaLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'priya@sunrise.demo', password: 'demo1234' },
+    });
+    const priyaCookie = extractCookie(priyaLogin.headers, 'carepulse_session');
+
+    // 1. Rohan uploads a past lab report PNG
+    const pngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const uploadRes = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/reports',
+      cookie: rohanCookie,
+      body: {
+        title: 'Metropolis CBC Report',
+        category: 'Lab Report',
+        reportDate: '2026-12-01',
+        notes: 'Fasting sample from last week',
+        name: 'cbc-metropolis.png',
+        type: 'image/png',
+        dataUrl: `data:image/png;base64,${pngBase64}`,
+      },
+    });
+    assert.equal(uploadRes.status, 201);
+    const reportId = uploadRes.json.report.id;
+    assert.equal(uploadRes.json.report.title, 'Metropolis CBC Report');
+    assert.equal(uploadRes.json.report.url, `/api/patient/reports/${reportId}`);
+
+    // 2. Rohan sees it in his dashboard & can download it; Ananya cannot
+    const rohanDash = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: rohanCookie,
+    });
+    assert.equal(rohanDash.status, 200);
+    assert.equal(rohanDash.json.pastReports.length, 1);
+
+    const patGetOk = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: `/api/patient/reports/${reportId}`,
+      cookie: rohanCookie,
+    });
+    assert.equal(patGetOk.status, 200);
+    assert.equal(patGetOk.headers['content-type'], 'image/png');
+
+    const otherPatGet = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: `/api/patient/reports/${reportId}`,
+      cookie: ananyaCookie,
+    });
+    assert.equal(otherPatGet.status, 404);
+
+    // 3. Linked doctor (Dr. Aarav at CityCare) sees the report on Rohan's patient record and can fetch it
+    const clinicPatients = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patients',
+      cookie: aaravCookie,
+    });
+    assert.equal(clinicPatients.status, 200);
+    const rohanRecord = clinicPatients.json.patients.find((p) => p.id === 'pat_rohan');
+    assert.equal(rohanRecord.pastReports.length, 1);
+    assert.equal(rohanRecord.pastReports[0].title, 'Metropolis CBC Report');
+
+    const docReportsList = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patients/pat_rohan/reports',
+      cookie: aaravCookie,
+    });
+    assert.equal(docReportsList.status, 200);
+    assert.equal(docReportsList.json.reports.length, 1);
+
+    const docGetFile = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: `/api/patient-reports/${reportId}`,
+      cookie: aaravCookie,
+    });
+    assert.equal(docGetFile.status, 200);
+    assert.equal(docGetFile.headers['content-type'], 'image/png');
+
+    // 4. Unlinked clinic (Dr. Priya at Sunrise) cannot access Rohan's report
+    const unlinkedDocGet = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: `/api/patient-reports/${reportId}`,
+      cookie: priyaCookie,
+    });
+    assert.equal(unlinkedDocGet.status, 404);
+
+    // 5. Ananya cannot delete Rohan's report; Rohan can delete his own report
+    const otherPatDel = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'DELETE',
+      url: `/api/patient/reports/${reportId}`,
+      cookie: ananyaCookie,
+    });
+    assert.equal(otherPatDel.status, 404);
+
+    const rohanDel = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'DELETE',
+      url: `/api/patient/reports/${reportId}`,
+      cookie: rohanCookie,
+    });
+    assert.equal(rohanDel.status, 200);
+
+    const docReportsAfter = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patients/pat_rohan/reports',
+      cookie: aaravCookie,
+    });
+    assert.equal(docReportsAfter.json.reports.length, 0);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

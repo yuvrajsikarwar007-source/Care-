@@ -301,6 +301,51 @@ export async function cancelPatientAppointment(appointmentId) {
   return data.appointment;
 }
 
+export async function uploadPatientPastReport(payload) {
+  const data = await apiRequest('/api/patient/reports', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        pastReports: [data.report, ...(state.patientDashboard.pastReports || [])],
+      },
+    };
+    notify();
+  }
+  return data.report;
+}
+
+export async function deletePatientPastReport(reportId) {
+  await apiRequest(`/api/patient/reports/${encodeURIComponent(reportId)}`, {
+    method: 'DELETE',
+  });
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        pastReports: (state.patientDashboard.pastReports || []).filter((r) => r.id !== reportId),
+      },
+    };
+    notify();
+  }
+}
+
+export async function fetchClinicPatientReports(patientId) {
+  const data = await apiRequest(`/api/patients/${encodeURIComponent(patientId)}/reports`);
+  const reports = data.reports || [];
+  state = {
+    ...state,
+    patients: state.patients.map((p) => (p.id === patientId ? { ...p, pastReports: reports } : p)),
+  };
+  notify();
+  return reports;
+}
+
 export async function createClinicAppointment(payload) {
   const data = await apiRequest('/api/appointments', {
     method: 'POST',
@@ -486,6 +531,51 @@ export async function cancelPatientAppointment(appointmentId) {
     notify();
   }
   return data.appointment;
+}
+
+export async function uploadPatientPastReport(payload) {
+  const data = await apiRequest('/api/patient/reports', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        pastReports: [data.report, ...(state.patientDashboard.pastReports || [])],
+      },
+    };
+    notify();
+  }
+  return data.report;
+}
+
+export async function deletePatientPastReport(reportId) {
+  await apiRequest(`/api/patient/reports/${encodeURIComponent(reportId)}`, {
+    method: 'DELETE',
+  });
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        pastReports: (state.patientDashboard.pastReports || []).filter((r) => r.id !== reportId),
+      },
+    };
+    notify();
+  }
+}
+
+export async function fetchClinicPatientReports(patientId) {
+  const data = await apiRequest(`/api/patients/${encodeURIComponent(patientId)}/reports`);
+  const reports = data.reports || [];
+  state = {
+    ...state,
+    patients: state.patients.map((p) => (p.id === patientId ? { ...p, pastReports: reports } : p)),
+  };
+  notify();
+  return reports;
 }
 
 export async function createClinicAppointment(payload) {

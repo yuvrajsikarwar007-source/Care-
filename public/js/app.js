@@ -30,6 +30,9 @@ import {
   togglePatientMedicineAdherence,
   requestPatientAppointment,
   cancelPatientAppointment,
+  uploadPatientPastReport,
+  deletePatientPastReport,
+  fetchClinicPatientReports,
   createClinicAppointment,
   updateClinicAppointment,
   deleteClinicAppointment,
@@ -872,14 +875,87 @@ function renderPatientSchedule(container, dash) {
 
 function renderPatientRecords(container, acc, dash) {
   const visits = dash.visits || [];
-  if (visits.length === 0) {
-    container.innerHTML = `<div class="card"><div class="card-body empty-state">No consultation records found yet.</div></div>`;
-    return;
-  }
+  const pastReports = dash.pastReports || [];
 
-  container.innerHTML = visits
-    .map(
-      (v) => `
+  container.innerHTML = `
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Upload Past Reports &amp; Prior Prescriptions</h2>
+          <div style="font-size:12px;color:var(--text-muted);">Share outside lab tests, scans, or previous prescriptions so your linked doctors can review them during consultation.</div>
+        </div>
+        <span class="badge badge-teal">${pastReports.length} Uploaded</span>
+      </div>
+      <div class="card-body">
+        <form id="patientUploadReportForm" class="form-grid-3" style="margin-bottom:16px;">
+          <div class="field">
+            <label for="prTitle">Report / Prescription Title *</label>
+            <input id="prTitle" type="text" required placeholder="e.g., CBC Lab Report or Old Rx" />
+          </div>
+          <div class="field">
+            <label for="prCategory">Category</label>
+            <select id="prCategory">
+              <option>Lab Report</option>
+              <option>Prior Prescription</option>
+              <option>Imaging / Scan</option>
+              <option>Discharge Summary</option>
+              <option>Other</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="prDate">Report Date</label>
+            <input id="prDate" type="date" />
+          </div>
+          <div class="field span-2">
+            <label for="prNotes">Notes for Doctor (Optional)</label>
+            <input id="prNotes" type="text" placeholder="e.g., Done at Metropolis Diagnostics last week" />
+          </div>
+          <div class="field">
+            <label for="prFile">File (PNG, JPG, WEBP, PDF · max 8 MB) *</label>
+            <input id="prFile" type="file" accept="image/png,image/jpeg,image/webp,.pdf" required />
+          </div>
+          <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;">
+            <button type="submit" class="btn btn-primary" id="prUploadSubmitBtn">Upload Past Report</button>
+          </div>
+        </form>
+
+        ${
+          pastReports.length === 0
+            ? `<div style="font-size:13px;color:var(--text-muted);padding:8px 0;">No past reports uploaded yet. Upload your previous reports above for your doctor to see.</div>`
+            : `<div style="display:flex;flex-direction:column;gap:8px;">
+                ${pastReports
+                  .map(
+                    (r) => `
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--border);border-radius:9px;background:var(--surface-alt);flex-wrap:wrap;">
+                      <div>
+                        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                          <strong>${escapeHtml(r.title)}</strong>
+                          <span class="badge badge-blue">${escapeHtml(r.category)}</span>
+                          ${r.reportDate ? `<span class="badge badge-slate">${escapeHtml(formatDate(r.reportDate))}</span>` : ''}
+                        </div>
+                        <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                          ${escapeHtml(r.name)} · ${escapeHtml(formatBytes(r.size))}${r.notes ? ` · ${escapeHtml(r.notes)}` : ''}
+                        </div>
+                      </div>
+                      <div style="display:flex;gap:6px;">
+                        <button type="button" class="btn btn-secondary btn-sm" data-view-pat-report="${escapeHtml(r.id)}">View</button>
+                        <button type="button" class="btn btn-danger btn-sm" data-del-pat-report="${escapeHtml(r.id)}">Delete</button>
+                      </div>
+                    </div>
+                  `
+                  )
+                  .join('')}
+              </div>`
+        }
+      </div>
+    </div>
+
+    ${
+      visits.length === 0
+        ? `<div class="card"><div class="card-body empty-state">No clinic consultation records found yet.</div></div>`
+        : visits
+            .map(
+              (v) => `
       <div class="card" style="margin-bottom:16px;">
         <div class="card-header">
           <div>
@@ -964,8 +1040,77 @@ function renderPatientRecords(container, acc, dash) {
         </div>
       </div>
     `
-    )
-    .join('');
+            )
+            .join('')
+    }
+  `;
+
+  container.querySelector('#patientUploadReportForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fileInput = container.querySelector('#prFile');
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      showToast('Please select a file to upload.');
+      return;
+    }
+    const allowed = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'];
+    const mime = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '');
+    if (!allowed.includes(mime)) {
+      showToast('Please upload a PNG, JPG, WEBP, or PDF file.');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      showToast('Maximum file size is 8 MB.');
+      return;
+    }
+
+    const submitBtn = container.querySelector('#prUploadSubmitBtn');
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Uploading...';
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await uploadPatientPastReport({
+          title: container.querySelector('#prTitle').value.trim(),
+          category: container.querySelector('#prCategory').value,
+          reportDate: container.querySelector('#prDate').value,
+          notes: container.querySelector('#prNotes').value.trim(),
+          name: file.name,
+          type: mime,
+          dataUrl: reader.result,
+        });
+        showToast('Past report uploaded and shared with your linked doctors!');
+      } catch (err) {
+        showToast(err.message);
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Upload Past Report';
+        }
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  container.querySelectorAll('[data-view-pat-report]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const rep = pastReports.find((r) => r.id === btn.dataset.viewPatReport);
+      if (rep) openAttachmentModal(rep);
+    })
+  );
+
+  container.querySelectorAll('[data-del-pat-report]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        await deletePatientPastReport(btn.dataset.delPatReport);
+        showToast('Past report removed');
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
+  );
 
   container.querySelectorAll('[data-pat-upload]').forEach((btn) =>
     btn.addEventListener('click', () => {
@@ -2059,6 +2204,7 @@ function renderConsultation(container) {
                 `
             }
             <div id="consultAllergyAlert"></div>
+            <div id="consultPastReports"></div>
           </div>
         </div>
 
@@ -2199,7 +2345,77 @@ function renderConsultation(container) {
   renderTestsBuilder();
   renderMedsBuilder();
   renderAllergyAlerts();
+  renderConsultationPastReports();
   renderLivePreview();
+}
+
+function renderConsultationPastReports() {
+  const wrap = document.getElementById('consultPastReports');
+  if (!wrap) return;
+  if (draft.showQuickPatient || !draft.patientId) {
+    wrap.innerHTML = '';
+    return;
+  }
+  const patient = getPatientById(draft.patientId);
+  if (!patient) {
+    wrap.innerHTML = '';
+    return;
+  }
+  const reports = patient.pastReports || [];
+  if (!patient.patientAccountId && reports.length === 0) {
+    wrap.innerHTML = '';
+    return;
+  }
+
+  wrap.innerHTML = `
+    <div style="margin-top:12px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-alt);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:13px;">Patient-Uploaded Past Reports &amp; Prior Rx (${reports.length})</strong>
+        <button type="button" class="btn btn-secondary btn-sm" id="refreshConsultReportsBtn">Refresh</button>
+      </div>
+      ${
+        reports.length === 0
+          ? `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">No outside reports uploaded by this patient yet.</div>`
+          : `<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+              ${reports
+                .map(
+                  (r) => `
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 9px;background:#fff;border:1px solid var(--border);border-radius:8px;font-size:12.5px;">
+                    <div>
+                      <strong>${escapeHtml(r.title)}</strong>
+                      <span class="badge badge-blue" style="margin-left:6px;">${escapeHtml(r.category)}</span>
+                      <div style="font-size:11.5px;color:var(--text-muted);">
+                        ${r.reportDate ? `${escapeHtml(formatDate(r.reportDate))} · ` : ''}${escapeHtml(r.name)}${
+                          r.notes ? ` · ${escapeHtml(r.notes)}` : ''
+                        }
+                      </div>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-sm" data-consult-view-report="${escapeHtml(r.id)}">View</button>
+                  </div>
+                `
+                )
+                .join('')}
+            </div>`
+      }
+    </div>
+  `;
+
+  wrap.querySelector('#refreshConsultReportsBtn')?.addEventListener('click', async () => {
+    try {
+      await fetchClinicPatientReports(patient.id);
+      renderConsultationPastReports();
+      showToast('Past reports refreshed');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  wrap.querySelectorAll('[data-consult-view-report]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const rep = reports.find((r) => r.id === btn.dataset.consultViewReport);
+      if (rep) openAttachmentModal(rep);
+    })
+  );
 }
 
 function getConsultationAllergyAnalysis() {
@@ -2291,6 +2507,7 @@ function bindConsultationEvents(container) {
     patSelect.addEventListener('change', (e) => {
       draft.patientId = e.target.value;
       renderAllergyAlerts();
+      renderConsultationPastReports();
       renderLivePreview();
     });
   }
@@ -2889,6 +3106,11 @@ function renderPatients(container) {
                               p.patientAccountId
                                 ? `<span class="badge badge-green" style="margin-top:4px;">Portal Linked</span>`
                                 : `<span class="badge badge-slate" style="margin-top:4px;">Not Linked</span>`
+                            }
+                            ${
+                              (p.pastReports || []).length > 0
+                                ? `<span class="badge badge-blue" style="margin-top:4px;">${p.pastReports.length} Past Report${p.pastReports.length === 1 ? '' : 's'}</span>`
+                                : ''
                             }
                           </td>
                           <td>
@@ -3514,6 +3736,7 @@ function openPatientHistoryModal(patientId) {
   const patient = getPatientById(patientId);
   if (!patient) return;
   const visits = getPatientVisits(patientId);
+  const pastReports = patient.pastReports || [];
 
   openModal(`
     <div class="modal-card">
@@ -3538,6 +3761,35 @@ function openPatientHistoryModal(patientId) {
           <span class="badge ${patient.patientAccountId ? 'badge-green' : 'badge-slate'}">
             ${patient.patientAccountId ? 'Patient Portal Linked' : 'Not Linked to Patient Portal'}
           </span>
+        </div>
+
+        <div style="margin-bottom:16px;padding:12px;border:1px solid var(--border);border-radius:10px;background:#fff;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <strong style="font-size:13.5px;">Patient-Uploaded Past Reports &amp; Prior Rx (${pastReports.length})</strong>
+            <button class="btn btn-secondary btn-sm" id="modalRefreshReportsBtn">Refresh</button>
+          </div>
+          ${
+            pastReports.length === 0
+              ? `<div style="font-size:12.5px;color:var(--text-muted);">No outside reports uploaded by this patient yet.</div>`
+              : pastReports
+                  .map(
+                    (r) => `
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:var(--surface-alt);font-size:12.5px;">
+                      <div>
+                        <strong>${escapeHtml(r.title)}</strong>
+                        <span class="badge badge-blue" style="margin-left:6px;">${escapeHtml(r.category)}</span>
+                        <div style="font-size:11.5px;color:var(--text-muted);">
+                          ${r.reportDate ? `${escapeHtml(formatDate(r.reportDate))} · ` : ''}${escapeHtml(r.name)} (${escapeHtml(formatBytes(r.size))})${
+                            r.notes ? ` · ${escapeHtml(r.notes)}` : ''
+                          }
+                        </div>
+                      </div>
+                      <button class="btn btn-secondary btn-sm" data-modal-view-report="${escapeHtml(r.id)}">View</button>
+                    </div>
+                  `
+                  )
+                  .join('')
+          }
         </div>
         ${
           visits.length === 0
@@ -3623,6 +3875,21 @@ function openPatientHistoryModal(patientId) {
   document.getElementById('modalEditPatientBtn').addEventListener('click', () => {
     openPatientFormModal(patient.id);
   });
+  document.getElementById('modalRefreshReportsBtn')?.addEventListener('click', async () => {
+    try {
+      await fetchClinicPatientReports(patient.id);
+      openPatientHistoryModal(patient.id);
+      showToast('Past reports refreshed');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  document.querySelectorAll('[data-modal-view-report]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const rep = pastReports.find((r) => r.id === btn.dataset.modalViewReport);
+      if (rep) openAttachmentModal(rep);
+    })
+  );
   document.getElementById('modalStartConsultBtn').addEventListener('click', () => {
     closeModal();
     navigate('consultation', { patientId: patient.id });

@@ -117,6 +117,20 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS patient_reports (
+      id TEXT PRIMARY KEY,
+      patient_account_id TEXT NOT NULL REFERENCES patient_accounts(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Lab Report',
+      report_date TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      original_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      storage_path TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS visits (
       id TEXT PRIMARY KEY,
       clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
