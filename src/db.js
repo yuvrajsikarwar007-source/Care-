@@ -197,6 +197,17 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS visit_messages (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      visit_id TEXT NOT NULL REFERENCES visits(id) ON DELETE CASCADE,
+      sender_role TEXT NOT NULL,
+      sender_id TEXT NOT NULL,
+      sender_name TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 
   // Safe migrations for existing carepulse.db files
@@ -513,6 +524,39 @@ function seedPatientDemoData(db) {
         '',
         nowIso,
         nowIso
+      );
+    }
+  }
+
+  const msgCount = db.prepare('SELECT COUNT(*) AS cnt FROM visit_messages').get();
+  if (!msgCount || msgCount.cnt === 0) {
+    const hasVis1 = db.prepare("SELECT id FROM visits WHERE id = 'vis_1' AND clinic_id = 'clinic_citycare'").get();
+    if (hasVis1) {
+      const t1 = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      const t2 = new Date(Date.now() - 90 * 60 * 1000).toISOString();
+      const insertMsg = db.prepare(`
+        INSERT INTO visit_messages (id, clinic_id, visit_id, sender_role, sender_id, sender_name, message, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      insertMsg.run(
+        'vmsg_demo_1',
+        'clinic_citycare',
+        'vis_1',
+        'patient',
+        'pacc_rohan',
+        'Rohan Kulkarni',
+        'Should I stop Paracetamol 500mg if my fever stays below 99°F?',
+        t1
+      );
+      insertMsg.run(
+        'vmsg_demo_2',
+        'clinic_citycare',
+        'vis_1',
+        'doctor',
+        'usr_aarav',
+        'Dr. Aarav Mehta, MD',
+        'Yes — if your temperature remains normal for 24 hours without fever, you can stop Paracetamol and continue rest and hydration.',
+        t2
       );
     }
   }

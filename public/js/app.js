@@ -28,6 +28,8 @@ import {
   patientLogout,
   refreshPatientDashboard,
   togglePatientMedicineAdherence,
+  sendPatientVisitMessage,
+  sendDoctorVisitMessage,
   requestPatientAppointment,
   cancelPatientAppointment,
   uploadPatientPastReport,
@@ -70,6 +72,7 @@ let authTab = 'login'; // 'login' | 'register'
 let globalQuery = '';
 let visitFilter = 'all';
 let queueFilter = 'active';
+let activeChatContext = null; // { visitId, role }
 
 let draft = createEmptyDraft();
 
@@ -591,7 +594,12 @@ function renderPatientOverview(container, acc, dash) {
             <div class="card">
               <div class="card-header">
                 <h2 class="card-title">Latest Diagnosis &amp; Doctor Met</h2>
-                <button class="btn btn-secondary btn-sm" id="openLatestRxBtn">Print / View Rx</button>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="btn btn-secondary btn-sm" id="openLatestChatBtn">
+                    Follow-Up Q&amp;A (${(latestVisit.messages || []).length})
+                  </button>
+                  <button class="btn btn-secondary btn-sm" id="openLatestRxBtn">Print / View Rx</button>
+                </div>
               </div>
               <div class="card-body">
                 <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(formatDateTime(latestVisit.visitDate))}</div>
@@ -710,6 +718,9 @@ function renderPatientOverview(container, acc, dash) {
   });
   container.querySelector('#openLatestRxBtn')?.addEventListener('click', () => {
     if (latestVisit) openPatientRxModal(acc, latestVisit);
+  });
+  container.querySelector('#openLatestChatBtn')?.addEventListener('click', () => {
+    if (latestVisit) openVisitChatModal(latestVisit.id, 'patient');
   });
   bindPatientAdherenceCheckboxes(container);
 }
@@ -964,7 +975,10 @@ function renderPatientRecords(container, acc, dash) {
               ${escapeHtml(formatDateTime(v.visitDate))} · ${escapeHtml(v.doctor.name)} (${escapeHtml(v.doctor.clinicName)})
             </div>
           </div>
-          <div style="display:flex;gap:8px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" data-pat-chat="${escapeHtml(v.id)}">
+              Follow-Up Q&amp;A (${(v.messages || []).length})
+            </button>
             ${
               v.uploadedRx
                 ? `<button class="btn btn-secondary btn-sm" data-pat-upload="${escapeHtml(v.id)}">View Uploaded Rx</button>`
@@ -1035,6 +1049,19 @@ function renderPatientRecords(container, acc, dash) {
           ${
             v.nextAppointmentAt
               ? `<div style="margin-top:10px;font-size:13px;"><span class="badge badge-teal">Next Appointment: ${escapeHtml(formatDateTime(v.nextAppointmentAt))}</span> ${escapeHtml(v.nextAppointmentNotes || '')}</div>`
+              : ''
+          }
+          ${
+            (v.messages || []).length > 0
+              ? (() => {
+                  const lastMsg = v.messages[v.messages.length - 1];
+                  return `<div style="margin-top:10px;padding:8px 10px;background:var(--surface-alt);border:1px solid var(--border);border-radius:8px;font-size:12.5px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <div>
+                      <strong>Latest Q&amp;A (${escapeHtml(lastMsg.senderName)}):</strong> ${escapeHtml(lastMsg.message)}
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-sm" data-pat-chat="${escapeHtml(v.id)}">Reply</button>
+                  </div>`;
+                })()
               : ''
           }
         </div>
@@ -1112,6 +1139,9 @@ function renderPatientRecords(container, acc, dash) {
     })
   );
 
+  container.querySelectorAll('[data-pat-chat]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitChatModal(btn.dataset.patChat, 'patient'))
+  );
   container.querySelectorAll('[data-pat-upload]').forEach((btn) =>
     btn.addEventListener('click', () => {
       const visit = visits.find((item) => item.id === btn.dataset.patUpload);
@@ -1621,8 +1651,16 @@ function renderDashboard(container) {
                               }
                             </td>
                             <td>
-                              <div style="display:flex;gap:6px;">
+                              <div style="display:flex;gap:6px;flex-wrap:wrap;">
                                 <button class="btn btn-secondary btn-sm" data-open-visit="${escapeHtml(v.id)}">View Rx</button>
+                                <button class="btn btn-secondary btn-sm" data-doc-chat="${escapeHtml(v.id)}">
+                                  Q&amp;A (${(v.messages || []).length})${
+                                    (v.messages || []).length > 0 &&
+                                    v.messages[v.messages.length - 1].senderRole === 'patient'
+                                      ? ' ●'
+                                      : ''
+                                  }
+                                </button>
                                 <button class="btn btn-secondary btn-sm" data-edit-visit="${escapeHtml(v.id)}">Edit</button>
                               </div>
                             </td>
@@ -1681,6 +1719,9 @@ function renderDashboard(container) {
   container.querySelector('[data-action="open-add-patient"]')?.addEventListener('click', () => openPatientFormModal());
   container.querySelectorAll('[data-open-visit]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-doc-chat]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitChatModal(btn.dataset.docChat, 'doctor'))
   );
   container.querySelectorAll('[data-edit-visit]').forEach((btn) =>
     btn.addEventListener('click', () => navigate('consultation', { editVisitId: btn.dataset.editVisit }))
@@ -3271,6 +3312,14 @@ function renderVisits(container) {
                           <td>
                             <div style="display:flex;flex-direction:column;gap:5px;">
                               <button class="btn btn-primary btn-sm" data-open-visit="${escapeHtml(v.id)}">Print / View Rx</button>
+                              <button class="btn btn-secondary btn-sm" data-doc-chat="${escapeHtml(v.id)}">
+                                Follow-Up Q&amp;A (${(v.messages || []).length})${
+                                  (v.messages || []).length > 0 &&
+                                  v.messages[v.messages.length - 1].senderRole === 'patient'
+                                    ? ' · New'
+                                    : ''
+                                }
+                              </button>
                               <div style="display:flex;gap:5px;">
                                 <button class="btn btn-secondary btn-sm" style="flex:1;" data-edit-visit="${escapeHtml(v.id)}">Edit</button>
                                 <button class="btn btn-secondary btn-sm" style="flex:1;" data-reschedule-visit="${escapeHtml(v.id)}">Reschedule</button>
@@ -3300,6 +3349,9 @@ function renderVisits(container) {
   );
   container.querySelectorAll('[data-open-visit]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-doc-chat]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitChatModal(btn.dataset.docChat, 'doctor'))
   );
   container.querySelectorAll('[data-edit-visit]').forEach((btn) =>
     btn.addEventListener('click', () => navigate('consultation', { editVisitId: btn.dataset.editVisit }))
@@ -3535,6 +3587,7 @@ function openModal(html) {
 }
 
 function closeModal() {
+  activeChatContext = null;
   const root = document.getElementById('modalRoot');
   root.classList.add('hidden');
   root.innerHTML = '';
@@ -3804,6 +3857,7 @@ function openPatientHistoryModal(patientId) {
                         <div style="font-size:12px;color:var(--text-muted);">${formatDateTime(v.visitDate)}</div>
                       </div>
                       <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        <button class="btn btn-secondary btn-sm" data-modal-chat="${escapeHtml(v.id)}">Q&amp;A (${(v.messages || []).length})</button>
                         <button class="btn btn-secondary btn-sm" data-modal-edit-visit="${escapeHtml(v.id)}">Edit</button>
                         <button class="btn btn-secondary btn-sm" data-modal-reschedule="${escapeHtml(v.id)}">Reschedule</button>
                         <button class="btn btn-secondary btn-sm" data-modal-rx="${escapeHtml(v.id)}">Print / View Rx</button>
@@ -3903,9 +3957,132 @@ function openPatientHistoryModal(patientId) {
   document.querySelectorAll('[data-modal-reschedule]').forEach((btn) =>
     btn.addEventListener('click', () => openRescheduleVisitModal(btn.dataset.modalReschedule))
   );
+  document.querySelectorAll('[data-modal-chat]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitChatModal(btn.dataset.modalChat, 'doctor'))
+  );
   document.querySelectorAll('[data-modal-rx]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.modalRx))
   );
+}
+
+function getVisitForChat(visitId, role) {
+  if (role === 'patient') {
+    const dash = getPatientDashboard();
+    return (dash?.visits || []).find((v) => v.id === visitId) || null;
+  }
+  return getClinicVisits().find((v) => v.id === visitId) || null;
+}
+
+function renderChatMessagesHtml(messages, viewerRole) {
+  if (!messages || messages.length === 0) {
+    return `<div class="empty-state" style="padding:24px 12px;">
+      No follow-up questions yet. ${
+        viewerRole === 'patient'
+          ? 'Ask your doctor a question about your medicines, dosage, or symptoms below.'
+          : 'When the patient sends a post-visit question, it will appear here in real time.'
+      }
+    </div>`;
+  }
+  return messages
+    .map((m) => {
+      const isSelf = m.senderRole === viewerRole;
+      return `
+        <div class="chat-bubble ${isSelf ? 'chat-self' : 'chat-other'}">
+          <div class="chat-meta">
+            <strong>${escapeHtml(m.senderName)}</strong>
+            <span>${escapeHtml(formatDateTime(m.createdAt))}</span>
+          </div>
+          <div class="chat-text">${escapeHtml(m.message)}</div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function refreshOpenVisitChat() {
+  if (!activeChatContext) return;
+  const listEl = document.getElementById('visitChatMessages');
+  if (!listEl) {
+    activeChatContext = null;
+    return;
+  }
+  const visit = getVisitForChat(activeChatContext.visitId, activeChatContext.role);
+  if (!visit) return;
+  listEl.innerHTML = renderChatMessagesHtml(visit.messages || [], activeChatContext.role);
+  listEl.scrollTop = listEl.scrollHeight;
+}
+
+function openVisitChatModal(visitId, role) {
+  const visit = getVisitForChat(visitId, role);
+  if (!visit) return;
+  const patient = role === 'doctor' ? getPatientById(visit.patientId) : null;
+  activeChatContext = { visitId, role };
+
+  openModal(`
+    <div class="modal-card" style="max-width:640px;">
+      <div class="modal-header">
+        <div>
+          <strong>Follow-Up Q&amp;A · ${escapeHtml(visit.disease)}</strong>
+          <div style="font-size:12px;color:var(--text-muted);">
+            ${
+              role === 'patient'
+                ? `${escapeHtml(visit.doctor?.name || 'Doctor')} (${escapeHtml(visit.doctor?.clinicName || '')})`
+                : `Patient: ${escapeHtml(patient?.fullName || 'Patient')} · Visit on ${escapeHtml(formatDate(visit.visitDate))}`
+            }
+          </div>
+        </div>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body" id="visitChatModalBody">
+        <div id="visitChatMessages" class="chat-thread">
+          ${renderChatMessagesHtml(visit.messages || [], role)}
+        </div>
+        <form id="visitChatForm" style="display:flex;gap:8px;margin-top:12px;">
+          <input
+            id="visitChatInput"
+            type="text"
+            required
+            maxlength="2000"
+            style="flex:1;padding:9px 11px;border:1px solid var(--border-strong);border-radius:8px;"
+            placeholder="${
+              role === 'patient'
+                ? 'e.g., Should I stop this tablet if fever goes down?'
+                : 'Write a reply to your patient...'
+            }"
+          />
+          <button type="submit" class="btn btn-primary" id="visitChatSendBtn">Send</button>
+        </form>
+      </div>
+    </div>
+  `);
+
+  const listEl = document.getElementById('visitChatMessages');
+  if (listEl) listEl.scrollTop = listEl.scrollHeight;
+  document.getElementById('visitChatInput')?.focus();
+
+  document.getElementById('visitChatForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('visitChatInput');
+    const sendBtn = document.getElementById('visitChatSendBtn');
+    const text = input?.value.trim();
+    if (!text) return;
+
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+      if (role === 'patient') {
+        await sendPatientVisitMessage(visitId, text);
+      } else {
+        await sendDoctorVisitMessage(visitId, text);
+      }
+      if (input) input.value = '';
+      refreshOpenVisitChat();
+      input?.focus();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (sendBtn) sendBtn.disabled = false;
+    }
+  });
 }
 
 function openVisitRxModal(visitId) {
@@ -4138,6 +4315,7 @@ function render() {
     appEl.classList.add('hidden');
     patEl.classList.remove('hidden');
     renderPatientPortal();
+    refreshOpenVisitChat();
     return;
   }
 
@@ -4154,6 +4332,7 @@ function render() {
     else if (currentView === 'patients') renderPatients(container);
     else if (currentView === 'visits') renderVisits(container);
     else if (currentView === 'settings') renderSettings(container);
+    refreshOpenVisitChat();
     return;
   }
 

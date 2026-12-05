@@ -172,6 +172,26 @@ function getVisitAdherenceRows(db, visitId, clinicId) {
     }));
 }
 
+function getVisitMessageRows(db, visitId, clinicId) {
+  return db
+    .prepare(`
+      SELECT id, visit_id, sender_role, sender_id, sender_name, message, created_at
+      FROM visit_messages
+      WHERE visit_id = ? AND clinic_id = ?
+      ORDER BY created_at ASC
+    `)
+    .all(visitId, clinicId)
+    .map((m) => ({
+      id: m.id,
+      visitId: m.visit_id,
+      senderRole: m.sender_role,
+      senderId: m.sender_id,
+      senderName: m.sender_name,
+      message: m.message,
+      createdAt: m.created_at,
+    }));
+}
+
 const APPOINTMENT_STATUSES = new Set([
   'Requested',
   'Confirmed',
@@ -486,6 +506,7 @@ function hydrateVisits(db, clinicId, visitRows, uploadBasePath = '/api/uploads')
         notes: m.notes,
       })),
       adherence: getVisitAdherenceRows(db, row.id, rowClinicId),
+      messages: getVisitMessageRows(db, row.id, rowClinicId),
     };
   });
 }
@@ -835,6 +856,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           acc.id
         );
 
+        const adherence = getVisitAdherenceRows(db, visitId, visitRow.clinic_id);
         return sendJson(res, 200, {
           visitId,
           medicineId,
@@ -842,8 +864,43 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           doseSlot,
           taken: nextTaken,
           takenAt,
-          adherence: getVisitAdherenceRows(db, visitId, visitRow.clinic_id),
+          adherence,
         });
+      }
+
+      const patMessageMatch = pathname.match(/^\/api\/patient\/visits\/([^/]+)\/messages$/);
+      if (patMessageMatch && method === 'POST') {
+        const visitId = decodeURIComponent(patMessageMatch[1]);
+        const visitRow = db
+          .prepare(`
+            SELECT v.id, v.clinic_id
+            FROM visits v
+            JOIN patients p ON p.id = v.patient_id
+            WHERE v.id = ? AND p.patient_account_id = ?
+            LIMIT 1
+          `)
+          .get(visitId, acc.id);
+
+        if (!visitRow) {
+          return sendJson(res, 404, { error: 'Visit not found for your patient account.' });
+        }
+
+        const body = await readJsonBody(req);
+        const messageText = String(body.message || '').trim().slice(0, 2000);
+        if (!messageText) {
+          return sendJson(res, 400, { error: 'Message cannot be empty.' });
+        }
+
+        const msgId = uid('vmsg');
+        const createdAt = new Date().toISOString();
+        db.prepare(`
+          INSERT INTO visit_messages (id, clinic_id, visit_id, sender_role, sender_id, sender_name, message, created_at)
+          VALUES (?, ?, ?, 'patient', ?, ?, ?, ?)
+        `).run(msgId, visitRow.clinic_id, visitId, acc.id, acc.fullName, messageText, createdAt);
+
+        const messages = getVisitMessageRows(db, visitId, visitRow.clinic_id);
+        const savedMessage = messages[messages.length - 1];
+        return sendJson(res, 201, { message: savedMessage, messages });
       }
 
       if (pathname === '/api/patient/reports' && method === 'POST') {
@@ -1436,6 +1493,34 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const updatedRow = db.prepare('SELECT * FROM visits WHERE id = ? AND clinic_id = ?').get(visitId, clinicId);
       const [visit] = hydrateVisits(db, clinicId, [updatedRow]);
       return sendJson(res, 200, { visit });
+    }
+
+    const visitMessageMatch = pathname.match(/^\/api\/visits\/([^/]+)\/messages$/);
+    if (visitMessageMatch && method === 'POST') {
+      const visitId = decodeURIComponent(visitMessageMatch[1]);
+      const visitRow = db
+        .prepare('SELECT id, patient_id FROM visits WHERE id = ? AND clinic_id = ?')
+        .get(visitId, clinicId);
+      if (!visitRow) {
+        return sendJson(res, 404, { error: 'Consultation visit not found in your clinic workspace.' });
+      }
+
+      const body = await readJsonBody(req);
+      const messageText = String(body.message || '').trim().slice(0, 2000);
+      if (!messageText) {
+        return sendJson(res, 400, { error: 'Message cannot be empty.' });
+      }
+
+      const msgId = uid('vmsg');
+      const createdAt = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO visit_messages (id, clinic_id, visit_id, sender_role, sender_id, sender_name, message, created_at)
+        VALUES (?, ?, ?, 'doctor', ?, ?, ?, ?)
+      `).run(msgId, clinicId, visitId, ctx.user.id, ctx.user.name, messageText, createdAt);
+
+      const messages = getVisitMessageRows(db, visitId, clinicId);
+      const savedMessage = messages[messages.length - 1];
+      return sendJson(res, 201, { message: savedMessage, messages });
     }
 
     const testMatch = pathname.match(/^\/api\/visits\/([^/]+)\/tests\/([^/]+)$/);

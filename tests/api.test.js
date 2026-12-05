@@ -1122,3 +1122,116 @@ test('Patient-Uploaded Past Reports: upload, doctor access, tenant isolation, an
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Follow-Up Q&A Chat per visit', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-chat-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = createDatabase(dbPath);
+
+  try {
+    const rohanLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'rohan@patient.demo', password: 'demo1234' },
+    });
+    const rohanCookie = extractCookie(rohanLogin.headers, 'carepulse_patient_session');
+
+    const ananyaLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'ananya@patient.demo', password: 'demo1234' },
+    });
+    const ananyaCookie = extractCookie(ananyaLogin.headers, 'carepulse_patient_session');
+
+    const aaravLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'aarav@citycare.demo', password: 'demo1234' },
+    });
+    const aaravCookie = extractCookie(aaravLogin.headers, 'carepulse_session');
+
+    const priyaLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'priya@sunrise.demo', password: 'demo1234' },
+    });
+    const priyaCookie = extractCookie(priyaLogin.headers, 'carepulse_session');
+
+    const emptyMsg = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/visits/vis_1/messages',
+      cookie: rohanCookie,
+      body: { message: '   ' },
+    });
+    assert.equal(emptyMsg.status, 400);
+
+    const crossPatMsg = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/visits/vis_1/messages',
+      cookie: ananyaCookie,
+      body: { message: 'Hello?' },
+    });
+    assert.equal(crossPatMsg.status, 404);
+
+    const crossDocMsg = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits/vis_1/messages',
+      cookie: priyaCookie,
+      body: { message: 'Hello?' },
+    });
+    assert.equal(crossDocMsg.status, 404);
+
+    const patAsk = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/visits/vis_1/messages',
+      cookie: rohanCookie,
+      body: { message: 'Can I take Cetirizine with warm water before bed?' },
+    });
+    assert.equal(patAsk.status, 201);
+    assert.equal(patAsk.json.message.senderRole, 'patient');
+    assert.ok(patAsk.json.messages.length >= 3);
+
+    const docReply = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits/vis_1/messages',
+      cookie: aaravCookie,
+      body: { message: 'Yes, warm water at bedtime is completely fine.' },
+    });
+    assert.equal(docReply.status, 201);
+    assert.equal(docReply.json.message.senderRole, 'doctor');
+
+    const rohanDash = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: rohanCookie,
+    });
+    assert.equal(rohanDash.status, 200);
+    const vis1 = rohanDash.json.visits.find((v) => v.id === 'vis_1');
+    assert.ok(vis1.messages.some((m) => m.message.includes('warm water at bedtime')));
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

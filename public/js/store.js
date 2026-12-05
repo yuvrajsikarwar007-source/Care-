@@ -248,6 +248,44 @@ export async function refreshPatientDashboard() {
   }
 }
 
+export async function sendPatientVisitMessage(visitId, message) {
+  const data = await apiRequest(
+    `/api/patient/visits/${encodeURIComponent(visitId)}/messages`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }
+  );
+  if (state.patientDashboard) {
+    state = {
+      ...state,
+      patientDashboard: {
+        ...state.patientDashboard,
+        visits: (state.patientDashboard.visits || []).map((v) =>
+          v.id === visitId ? { ...v, messages: data.messages || [] } : v
+        ),
+      },
+    };
+    notify();
+  }
+  return data;
+}
+
+export async function sendDoctorVisitMessage(visitId, message) {
+  const data = await apiRequest(`/api/visits/${encodeURIComponent(visitId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ message }),
+  });
+  state = {
+    ...state,
+    visits: state.visits.map((v) =>
+      v.id === visitId ? { ...v, messages: data.messages || [] } : v
+    ),
+  };
+  notify();
+  return data;
+}
+
 export async function togglePatientMedicineAdherence(visitId, payload) {
   const updated = await apiRequest(
     `/api/patient/visits/${encodeURIComponent(visitId)}/adherence`,
