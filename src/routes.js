@@ -30,6 +30,88 @@ const ALLOWED_UPLOAD_TYPES = new Set([
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_JSON_BYTES = 12 * 1024 * 1024;
 
+const sseChannels = new Map();
+
+function emitSyncEvent(channelKey, payload) {
+  const subs = sseChannels.get(channelKey);
+  if (!subs || subs.size === 0) return;
+  const frame = `event: sync\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of subs) {
+    try {
+      res.write(frame);
+    } catch {
+      subs.delete(res);
+    }
+  }
+}
+
+function emitClinicAndLinkedPatient(db, clinicId, patientAccountId, resource) {
+  if (clinicId) emitSyncEvent(`clinic:${clinicId}`, { type: 'sync', resource });
+  if (patientAccountId) emitSyncEvent(`patient:${patientAccountId}`, { type: 'sync', resource });
+}
+
+function emitSyncForClinicPatientId(db, clinicId, patientId, resource) {
+  emitSyncEvent(`clinic:${clinicId}`, { type: 'sync', resource });
+  if (patientId) {
+    const row = db
+      .prepare('SELECT patient_account_id FROM patients WHERE id = ? AND clinic_id = ?')
+      .get(patientId, clinicId);
+    if (row?.patient_account_id) {
+      emitSyncEvent(`patient:${row.patient_account_id}`, { type: 'sync', resource });
+    }
+  }
+}
+
+function emitPatientAndLinkedClinics(db, patientAccountId, resource, extraClinicIds = []) {
+  emitSyncEvent(`patient:${patientAccountId}`, { type: 'sync', resource });
+  const clinicIds = new Set(extraClinicIds.filter(Boolean));
+  const rows = db
+    .prepare('SELECT DISTINCT clinic_id FROM patients WHERE patient_account_id = ?')
+    .all(patientAccountId);
+  for (const r of rows) clinicIds.add(r.clinic_id);
+  for (const cid of clinicIds) {
+    emitSyncEvent(`clinic:${cid}`, { type: 'sync', resource });
+  }
+}
+
+function openSseStream(req, res, channelKey) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+  });
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+  if (!sseChannels.has(channelKey)) {
+    sseChannels.set(channelKey, new Set());
+  }
+  const subs = sseChannels.get(channelKey);
+  subs.add(res);
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(heartbeat);
+    subs.delete(res);
+    if (subs.size === 0) sseChannels.delete(channelKey);
+  };
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      cleanup();
+    }
+  }, 25000);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
+  req.on('close', cleanup);
+  if (typeof res.on === 'function') {
+    res.on('close', cleanup);
+  }
+}
+
 function sendJson(res, status, data, extraHeaders = {}) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
@@ -633,6 +715,11 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
         return sendJson(res, 200, { patientAccount: acc });
       }
 
+      if (pathname === '/api/patient/events' && method === 'GET') {
+        openSseStream(req, res, `patient:${acc.id}`);
+        return;
+      }
+
       if (pathname === '/api/patient/clinics' && method === 'GET') {
         return sendJson(res, 200, { clinics: listAvailableClinics(db) });
       }
@@ -760,6 +847,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
         const created = db.prepare('SELECT * FROM appointments WHERE id = ?').get(apptId);
         const [appointment] = hydrateAppointments(db, [created]);
+        emitPatientAndLinkedClinics(db, acc.id, 'appointments', [clinicId]);
         return sendJson(res, 201, { appointment });
       }
 
@@ -787,6 +875,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
         db.prepare("UPDATE appointments SET status = 'Cancelled', updated_at = ? WHERE id = ?").run(now, apptId);
         const updated = db.prepare('SELECT * FROM appointments WHERE id = ?').get(apptId);
         const [appointment] = hydrateAppointments(db, [updated]);
+        emitPatientAndLinkedClinics(db, acc.id, 'appointments', [row.clinic_id]);
         return sendJson(res, 200, { appointment });
       }
 
@@ -857,6 +946,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
         );
 
         const adherence = getVisitAdherenceRows(db, visitId, visitRow.clinic_id);
+        emitPatientAndLinkedClinics(db, acc.id, 'adherence', [visitRow.clinic_id]);
         return sendJson(res, 200, {
           visitId,
           medicineId,
@@ -900,6 +990,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
         const messages = getVisitMessageRows(db, visitId, visitRow.clinic_id);
         const savedMessage = messages[messages.length - 1];
+        emitPatientAndLinkedClinics(db, acc.id, 'messages', [visitRow.clinic_id]);
         return sendJson(res, 201, { message: savedMessage, messages });
       }
 
@@ -939,6 +1030,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           createdAt
         );
 
+        emitPatientAndLinkedClinics(db, acc.id, 'reports');
         return sendJson(res, 201, {
           report: {
             id: saved.fileId,
@@ -971,6 +1063,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           if (absPath.startsWith(path.resolve(uploadsDir)) && fs.existsSync(absPath)) {
             fs.unlinkSync(absPath);
           }
+          emitPatientAndLinkedClinics(db, acc.id, 'reports');
           return sendJson(res, 200, { ok: true, id: reportId });
         }
         return serveFileFromDisk(res, row, uploadsDir);
@@ -1139,6 +1232,11 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 200, { user: ctx.user, clinic: ctx.clinic });
     }
 
+    if (pathname === '/api/events' && method === 'GET') {
+      openSseStream(req, res, `clinic:${clinicId}`);
+      return;
+    }
+
     if (pathname === '/api/clinic' && method === 'PATCH') {
       const body = await readJsonBody(req);
       const next = {
@@ -1249,6 +1347,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       `).run(id, clinicId, fullName, age, gender, phone, email, bloodGroup, allergies, matchedAccountId, createdAt);
 
       const row = db.prepare('SELECT * FROM patients WHERE id = ? AND clinic_id = ?').get(id, clinicId);
+      emitClinicAndLinkedPatient(db, clinicId, matchedAccountId, 'patients');
       return sendJson(res, 201, { patient: mapPatient(row, db) });
     }
 
@@ -1279,6 +1378,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       if (method === 'DELETE') {
         db.prepare('DELETE FROM patients WHERE id = ? AND clinic_id = ?').run(patientId, clinicId);
+        emitClinicAndLinkedPatient(db, clinicId, existing.patient_account_id, 'patients');
         return sendJson(res, 200, { ok: true, id: patientId });
       }
 
@@ -1319,6 +1419,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const updated = db
         .prepare('SELECT * FROM patients WHERE id = ? AND clinic_id = ?')
         .get(patientId, clinicId);
+      emitClinicAndLinkedPatient(db, clinicId, matchedAccountId || existing.patient_account_id, 'patients');
       return sendJson(res, 200, { patient: mapPatient(updated, db) });
     }
 
@@ -1399,6 +1500,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       const savedRow = db.prepare('SELECT * FROM visits WHERE id = ? AND clinic_id = ?').get(visitId, clinicId);
       const [visit] = hydrateVisits(db, clinicId, [savedRow]);
+      emitSyncForClinicPatientId(db, clinicId, patientId, 'visits');
       return sendJson(res, 201, { visit });
     }
 
@@ -1414,6 +1516,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       if (method === 'DELETE') {
         db.prepare('DELETE FROM visits WHERE id = ? AND clinic_id = ?').run(visitId, clinicId);
+        emitSyncForClinicPatientId(db, clinicId, existing.patient_id, 'visits');
         return sendJson(res, 200, { ok: true, id: visitId });
       }
 
@@ -1492,6 +1595,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       const updatedRow = db.prepare('SELECT * FROM visits WHERE id = ? AND clinic_id = ?').get(visitId, clinicId);
       const [visit] = hydrateVisits(db, clinicId, [updatedRow]);
+      emitSyncForClinicPatientId(db, clinicId, existing.patient_id, 'visits');
       return sendJson(res, 200, { visit });
     }
 
@@ -1520,6 +1624,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       const messages = getVisitMessageRows(db, visitId, clinicId);
       const savedMessage = messages[messages.length - 1];
+      emitSyncForClinicPatientId(db, clinicId, visitRow.patient_id, 'messages');
       return sendJson(res, 201, { message: savedMessage, messages });
     }
 
@@ -1535,6 +1640,8 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       }
       const nextStatus = row.status === 'Completed' ? 'Ordered' : 'Completed';
       db.prepare('UPDATE visit_tests SET status = ? WHERE id = ? AND clinic_id = ?').run(nextStatus, testId, clinicId);
+      const visitOwner = db.prepare('SELECT patient_id FROM visits WHERE id = ? AND clinic_id = ?').get(visitId, clinicId);
+      emitSyncForClinicPatientId(db, clinicId, visitOwner?.patient_id, 'tests');
       return sendJson(res, 200, { id: testId, status: nextStatus });
     }
 
@@ -1613,6 +1720,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       const created = db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(apptId, clinicId);
       const [appointment] = hydrateAppointments(db, [created]);
+      emitClinicAndLinkedPatient(db, clinicId, patientRow.patient_account_id, 'appointments');
       return sendJson(res, 201, { appointment });
     }
 
@@ -1628,6 +1736,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       if (method === 'DELETE') {
         db.prepare('DELETE FROM appointments WHERE id = ? AND clinic_id = ?').run(apptId, clinicId);
+        emitClinicAndLinkedPatient(db, clinicId, existing.patient_account_id, 'appointments');
         return sendJson(res, 200, { ok: true, id: apptId });
       }
 
@@ -1702,6 +1811,7 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
       const updated = db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(apptId, clinicId);
       const [appointment] = hydrateAppointments(db, [updated]);
+      emitClinicAndLinkedPatient(db, clinicId, existing.patient_account_id, 'appointments');
       return sendJson(res, 200, { appointment });
     }
 

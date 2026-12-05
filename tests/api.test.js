@@ -1123,14 +1123,64 @@ test('Patient-Uploaded Past Reports: upload, doctor access, tenant isolation, an
   }
 });
 
-test('Follow-Up Q&A Chat per visit', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-chat-test-'));
+function openMockSse({ db, uploadsDir, url, cookie = '' }) {
+  const req = new PassThrough();
+  req.method = 'GET';
+  req.url = url;
+  req.headers = cookie ? { cookie } : {};
+
+  let statusCode = 0;
+  let headers = {};
+  const chunks = [];
+
+  const res = new PassThrough();
+  res.writeHead = (code, hdrs = {}) => {
+    statusCode = code;
+    headers = Object.fromEntries(
+      Object.entries(hdrs).map(([k, v]) => [k.toLowerCase(), v])
+    );
+  };
+  const origWrite = res.write.bind(res);
+  res.write = (chunk) => {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
+    return origWrite(chunk);
+  };
+
+  handleApiRequest(req, res, { db, uploadsDir });
+
+  return {
+    get status() {
+      return statusCode;
+    },
+    get headers() {
+      return headers;
+    },
+    get text() {
+      return chunks.join('');
+    },
+    close() {
+      req.emit('close');
+      req.destroy();
+      res.destroy();
+    },
+  };
+}
+
+test('Follow-Up Q&A Chat per visit and SSE Live Sync events', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-chat-sse-test-'));
   const dbPath = path.join(tmpDir, 'test.db');
   const uploadsDir = path.join(tmpDir, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
   const db = createDatabase(dbPath);
 
   try {
+    // 1. Unauthenticated SSE rejected
+    const unauthPatSse = await invokeApi({ db, uploadsDir, method: 'GET', url: '/api/patient/events' });
+    assert.equal(unauthPatSse.status, 401);
+    const unauthDocSse = await invokeApi({ db, uploadsDir, method: 'GET', url: '/api/events' });
+    assert.equal(unauthDocSse.status, 401);
+
+    // 2. Sign in Rohan, Ananya, Dr. Aarav, Dr. Priya
     const rohanLogin = await invokeApi({
       db,
       uploadsDir,
@@ -1167,6 +1217,18 @@ test('Follow-Up Q&A Chat per visit', async () => {
     });
     const priyaCookie = extractCookie(priyaLogin.headers, 'carepulse_session');
 
+    // 3. Open SSE streams for Rohan (patient) and Dr. Aarav (doctor)
+    const patSse = openMockSse({ db, uploadsDir, url: '/api/patient/events', cookie: rohanCookie });
+    const docSse = openMockSse({ db, uploadsDir, url: '/api/events', cookie: aaravCookie });
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(patSse.status, 200);
+    assert.ok(patSse.headers['content-type'].includes('text/event-stream'));
+    assert.ok(patSse.text.includes('event: connected'));
+    assert.equal(docSse.status, 200);
+    assert.ok(docSse.text.includes('event: connected'));
+
+    // 4. Empty message rejected; cross-patient and cross-clinic chat rejected
     const emptyMsg = await invokeApi({
       db,
       uploadsDir,
@@ -1197,6 +1259,7 @@ test('Follow-Up Q&A Chat per visit', async () => {
     });
     assert.equal(crossDocMsg.status, 404);
 
+    // 5. Rohan sends a follow-up question -> Dr. Aarav's SSE stream receives event: sync
     const patAsk = await invokeApi({
       db,
       uploadsDir,
@@ -1208,7 +1271,10 @@ test('Follow-Up Q&A Chat per visit', async () => {
     assert.equal(patAsk.status, 201);
     assert.equal(patAsk.json.message.senderRole, 'patient');
     assert.ok(patAsk.json.messages.length >= 3);
+    assert.ok(docSse.text.includes('event: sync'));
+    assert.ok(docSse.text.includes('"resource":"messages"'));
 
+    // 6. Dr. Aarav replies -> Rohan's SSE stream receives event: sync
     const docReply = await invokeApi({
       db,
       uploadsDir,
@@ -1219,6 +1285,24 @@ test('Follow-Up Q&A Chat per visit', async () => {
     });
     assert.equal(docReply.status, 201);
     assert.equal(docReply.json.message.senderRole, 'doctor');
+    assert.ok(patSse.text.includes('event: sync'));
+    assert.ok(patSse.text.includes('"resource":"messages"'));
+
+    // 7. Dr. Aarav creates a new visit for Rohan -> Rohan's SSE stream receives visits sync and dashboard shows it
+    const newVisit = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits',
+      cookie: aaravCookie,
+      body: {
+        patientId: 'pat_rohan',
+        disease: 'Recovery Follow-up',
+        notes: 'All clear',
+      },
+    });
+    assert.equal(newVisit.status, 201);
+    assert.ok(patSse.text.includes('"resource":"visits"'));
 
     const rohanDash = await invokeApi({
       db,
@@ -1230,6 +1314,10 @@ test('Follow-Up Q&A Chat per visit', async () => {
     assert.equal(rohanDash.status, 200);
     const vis1 = rohanDash.json.visits.find((v) => v.id === 'vis_1');
     assert.ok(vis1.messages.some((m) => m.message.includes('warm water at bedtime')));
+    assert.ok(rohanDash.json.visits.some((v) => v.disease === 'Recovery Follow-up'));
+
+    patSse.close();
+    docSse.close();
   } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

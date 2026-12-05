@@ -73,6 +73,7 @@ let globalQuery = '';
 let visitFilter = 'all';
 let queueFilter = 'active';
 let activeChatContext = null; // { visitId, role }
+let pendingLiveRender = false;
 
 let draft = createEmptyDraft();
 
@@ -4296,11 +4297,58 @@ async function copyVisitSummary(visitId) {
 
 /* ---------------- Root Render & Bootstrap ---------------- */
 
-function render() {
+function updateLiveSyncIndicators() {
+  const { liveSyncStatus } = getState();
+  const labelMap = {
+    live: '● Live Sync',
+    reconnecting: '● Reconnecting...',
+    connecting: '● Connecting...',
+    idle: '● Offline',
+  };
+  const classMap = {
+    live: 'live-pill live-on',
+    reconnecting: 'live-pill live-reconnecting',
+    connecting: 'live-pill live-connecting',
+    idle: 'live-pill live-connecting',
+  };
+  const label = labelMap[liveSyncStatus] || labelMap.connecting;
+  const cls = classMap[liveSyncStatus] || classMap.connecting;
+
+  const patBadge = document.getElementById('patientLiveStatus');
+  if (patBadge) {
+    patBadge.textContent = label;
+    patBadge.className = cls;
+  }
+  const docBadge = document.getElementById('clinicLiveStatus');
+  if (docBadge) {
+    docBadge.textContent = label;
+    docBadge.className = cls;
+  }
+}
+
+function isEditingFormField() {
+  const active = document.activeElement;
+  if (!active || !['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) return false;
+  return Boolean(
+    active.closest('#mainContent, #patientMainContent, #modalRoot') &&
+      active.id !== 'globalSearchInput'
+  );
+}
+
+function render(options = {}) {
   const state = getState();
   const authEl = document.getElementById('authScreen');
   const appEl = document.getElementById('app');
   const patEl = document.getElementById('patientApp');
+
+  updateLiveSyncIndicators();
+
+  if (options.fromStore && isEditingFormField()) {
+    refreshOpenVisitChat();
+    pendingLiveRender = true;
+    return;
+  }
+  pendingLiveRender = false;
 
   if (state.loading) {
     authEl.classList.remove('hidden');
@@ -4356,11 +4404,6 @@ function init() {
     showToast('Signed out from Patient Portal');
   });
 
-  document.getElementById('refreshPatientBtn').addEventListener('click', async () => {
-    await refreshPatientDashboard();
-    showToast('Records refreshed');
-  });
-
   document.getElementById('quickConsultBtn').addEventListener('click', () => navigate('consultation'));
   document.getElementById('mobileMenuBtn').addEventListener('click', () => {
     document.getElementById('sidebar').classList.toggle('open');
@@ -4389,7 +4432,17 @@ function init() {
     render();
   });
 
-  subscribe(() => render());
+  document.addEventListener('focusout', () => {
+    if (pendingLiveRender) {
+      setTimeout(() => {
+        if (pendingLiveRender && !isEditingFormField()) {
+          render();
+        }
+      }, 60);
+    }
+  });
+
+  subscribe(() => render({ fromStore: true }));
   bootstrapSession();
 }
 

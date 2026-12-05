@@ -1,6 +1,7 @@
 let state = {
   loading: true,
   mode: null, // 'doctor' | 'patient' | null
+  liveSyncStatus: 'idle', // 'idle' | 'connecting' | 'live' | 'reconnecting'
   user: null,
   clinic: null,
   patients: [],
@@ -10,6 +11,13 @@ let state = {
   patientAccount: null,
   patientDashboard: null,
 };
+
+let activeEventSource = null;
+let activeEventMode = null;
+let syncDebounceTimer = null;
+let fallbackPollTimer = null;
+let syncInFlight = false;
+let visibilityBound = false;
 
 const listeners = new Set();
 
@@ -87,6 +95,135 @@ export function getPatientVisits(patientId) {
   return state.visits.filter((v) => v.patientId === patientId);
 }
 
+function setLiveSyncStatus(nextStatus) {
+  if (state.liveSyncStatus === nextStatus) return;
+  state = { ...state, liveSyncStatus: nextStatus };
+  notify();
+}
+
+function scheduleWorkspaceSync() {
+  if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+  syncDebounceTimer = setTimeout(() => {
+    syncDebounceTimer = null;
+    syncActiveWorkspace();
+  }, 150);
+}
+
+async function syncActiveWorkspace() {
+  if (syncInFlight || !state.mode) return;
+  syncInFlight = true;
+  try {
+    if (state.mode === 'patient') {
+      const dash = await apiRequest('/api/patient/dashboard');
+      const prevJson = JSON.stringify(state.patientDashboard);
+      const nextJson = JSON.stringify(dash);
+      if (prevJson !== nextJson) {
+        state = {
+          ...state,
+          patientAccount: dash.patientAccount,
+          patientDashboard: dash,
+        };
+        notify();
+      }
+    } else if (state.mode === 'doctor') {
+      const [patientsRes, visitsRes, teamRes, apptsRes] = await Promise.all([
+        apiRequest('/api/patients'),
+        apiRequest('/api/visits'),
+        apiRequest('/api/clinic/team'),
+        apiRequest('/api/appointments'),
+      ]);
+      const nextPatients = patientsRes.patients || [];
+      const nextVisits = visitsRes.visits || [];
+      const nextAppts = apptsRes.appointments || [];
+      const nextTeam = teamRes.members || [];
+      const changed =
+        JSON.stringify(state.patients) !== JSON.stringify(nextPatients) ||
+        JSON.stringify(state.visits) !== JSON.stringify(nextVisits) ||
+        JSON.stringify(state.appointments) !== JSON.stringify(nextAppts) ||
+        JSON.stringify(state.teamMembers) !== JSON.stringify(nextTeam);
+      if (changed) {
+        state = {
+          ...state,
+          patients: nextPatients,
+          visits: nextVisits,
+          appointments: nextAppts,
+          teamMembers: nextTeam,
+        };
+        notify();
+      }
+    }
+  } catch {
+    // Ignore transient background sync errors
+  } finally {
+    syncInFlight = false;
+  }
+}
+
+export function stopLiveSync() {
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
+  if (fallbackPollTimer) {
+    clearInterval(fallbackPollTimer);
+    fallbackPollTimer = null;
+  }
+  if (activeEventSource) {
+    activeEventSource.close();
+    activeEventSource = null;
+  }
+  activeEventMode = null;
+  if (state.liveSyncStatus !== 'idle') {
+    state = { ...state, liveSyncStatus: 'idle' };
+  }
+}
+
+function startLiveSync(mode) {
+  if (typeof EventSource === 'undefined') return;
+  if (activeEventMode === mode && activeEventSource) return;
+  stopLiveSync();
+  activeEventMode = mode;
+  setLiveSyncStatus('connecting');
+
+  const url = mode === 'patient' ? '/api/patient/events' : '/api/events';
+  const es = new EventSource(url, { withCredentials: true });
+  activeEventSource = es;
+
+  es.addEventListener('connected', () => {
+    setLiveSyncStatus('live');
+  });
+  es.onopen = () => {
+    setLiveSyncStatus('live');
+  };
+  es.addEventListener('sync', () => {
+    scheduleWorkspaceSync();
+  });
+  es.onerror = () => {
+    if (activeEventSource === es) {
+      setLiveSyncStatus('reconnecting');
+    }
+  };
+
+  fallbackPollTimer = setInterval(() => {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'visible' &&
+      state.liveSyncStatus !== 'live'
+    ) {
+      syncActiveWorkspace();
+    }
+  }, 15000);
+
+  if (!visibilityBound && typeof document !== 'undefined') {
+    visibilityBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && state.mode) {
+        scheduleWorkspaceSync();
+      }
+    });
+  }
+}
+
 async function loadDoctorWorkspaceData() {
   const [patientsRes, visitsRes, teamRes, apptsRes] = await Promise.all([
     apiRequest('/api/patients'),
@@ -107,6 +244,7 @@ async function loadDoctorWorkspaceData() {
     patientDashboard: null,
   };
   notify();
+  startLiveSync('doctor');
 }
 
 async function loadPatientDashboardData() {
@@ -125,6 +263,7 @@ async function loadPatientDashboardData() {
     patientDashboard: dash,
   };
   notify();
+  startLiveSync('patient');
 }
 
 export async function bootstrapSession() {
@@ -186,9 +325,11 @@ export async function logout() {
   try {
     await apiRequest('/api/auth/logout', { method: 'POST' });
   } finally {
+    stopLiveSync();
     state = {
       loading: false,
       mode: null,
+      liveSyncStatus: 'idle',
       user: null,
       clinic: null,
       patients: [],
@@ -226,9 +367,11 @@ export async function patientLogout() {
   try {
     await apiRequest('/api/patient/auth/logout', { method: 'POST' });
   } finally {
+    stopLiveSync();
     state = {
       loading: false,
       mode: null,
+      liveSyncStatus: 'idle',
       user: null,
       clinic: null,
       patients: [],
