@@ -1475,3 +1475,76 @@ test('Billing, Receipts & Invoices: fees, test charges, Paid/Pending sync & tena
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Vitals History Charts: extractVitalsHistory and renderVitalsChartsHtml parse & plot trends accurately', async () => {
+  const { extractVitalsHistory, renderVitalsChartsHtml } = await import('../public/js/utils.js');
+
+  // 1. Empty / missing vitals case
+  const emptyHistory = extractVitalsHistory([{ visitDate: '2026-01-01T10:00:00Z', vitals: {} }]);
+  assert.equal(emptyHistory.totalReadings, 0);
+  const emptyHtml = renderVitalsChartsHtml([{ visitDate: '2026-01-01T10:00:00Z', vitals: {} }]);
+  assert.match(emptyHtml, /No vitals/i);
+
+  // 2. Single-reading edge case (renders reference dot without polyline)
+  const singleHtml = renderVitalsChartsHtml([
+    {
+      visitDate: '2026-01-05T10:00:00Z',
+      disease: 'Routine Checkup',
+      vitals: { bp: '122/78 mmHg', temp: '98.6 F', pulse: '74 bpm', spo2: '99%' },
+    },
+  ]);
+  assert.match(singleHtml, /<svg/);
+  assert.match(singleHtml, /122\/78/);
+  assert.match(singleHtml, /<circle/);
+
+  // 3. Multi-visit out-of-order timestamps -> sorted chronologically & plots dual-line BP + temp/pulse/spo2
+  const multiVisits = [
+    {
+      visitDate: '2026-02-15T11:30:00Z',
+      disease: 'Follow-up Recovery',
+      vitals: { bp: '118/76', temp: '98.4 °F', pulse: '72 bpm', spo2: '99%' },
+    },
+    {
+      visitDate: '2026-02-01T09:00:00Z',
+      disease: 'Acute Fever',
+      vitals: { bp: '136/88 mmHg', temp: '101.8 °F', pulse: '96 bpm', spo2: '96%' },
+    },
+    {
+      visitDate: '2026-02-08T14:15:00Z',
+      disease: 'Mid-course Review',
+      vitals: { bp: '126/82', temp: '99.5', pulse: '84', spo2: '98' },
+    },
+  ];
+
+  const history = extractVitalsHistory(multiVisits);
+  assert.equal(history.bp.length, 3);
+  assert.equal(history.temp.length, 3);
+  assert.equal(history.pulse.length, 3);
+  assert.equal(history.spo2.length, 3);
+  assert.equal(history.totalReadings, 12);
+
+  // Chronological sorting check (oldest first -> newest last)
+  assert.equal(history.bp[0].systolic, 136);
+  assert.equal(history.bp[0].diastolic, 88);
+  assert.equal(history.bp[1].systolic, 126);
+  assert.equal(history.bp[2].systolic, 118);
+  assert.equal(history.bp[2].diastolic, 76);
+
+  assert.equal(history.temp[0].value, 101.8);
+  assert.equal(history.temp[2].value, 98.4);
+  assert.equal(history.pulse[0].value, 96);
+  assert.equal(history.pulse[2].value, 72);
+  assert.equal(history.spo2[0].value, 96);
+  assert.equal(history.spo2[2].value, 99);
+
+  const chartsHtml = renderVitalsChartsHtml(multiVisits);
+  assert.match(chartsHtml, /class="vitals-chart-grid"/);
+  assert.match(chartsHtml, /Blood Pressure/);
+  assert.match(chartsHtml, /Temperature/);
+  assert.match(chartsHtml, /Pulse Rate/);
+  assert.match(chartsHtml, /SpO2/);
+  assert.match(chartsHtml, /Systolic/);
+  assert.match(chartsHtml, /Diastolic/);
+  assert.match(chartsHtml, /<polyline/);
+  assert.match(chartsHtml, /Latest: 118\/76/);
+});

@@ -64,6 +64,7 @@ import {
   computeVisitAdherence,
   analyzePatientAllergies,
   buildPatientWhatsappSummary,
+  renderVitalsChartsHtml,
   hydrateIcons,
 } from './utils.js';
 
@@ -735,6 +736,19 @@ function renderPatientOverview(container, acc, dash) {
               </div>
             </div>
           </div>
+
+          <div class="card" style="margin-top:16px;">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Vitals Trend Charts</h2>
+                <div style="font-size:12px;color:var(--text-muted);">Blood pressure, temperature, pulse &amp; SpO2 across your clinic visits</div>
+              </div>
+              <span class="badge badge-teal">${visits.length} Visit${visits.length === 1 ? '' : 's'}</span>
+            </div>
+            <div class="card-body">
+              ${renderVitalsChartsHtml(visits)}
+            </div>
+          </div>
         `
     }
   `;
@@ -998,6 +1012,24 @@ function renderPatientRecords(container, acc, dash) {
         }
       </div>
     </div>
+
+    ${
+      visits.length > 0
+        ? `
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Vitals History Trends</h2>
+          <div style="font-size:12px;color:var(--text-muted);">BP, temperature, pulse &amp; SpO2 tracked chronologically across visits</div>
+        </div>
+        <span class="badge badge-teal">${visits.length} Visit${visits.length === 1 ? '' : 's'}</span>
+      </div>
+      <div class="card-body">
+        ${renderVitalsChartsHtml(visits)}
+      </div>
+    </div>`
+        : ''
+    }
 
     ${
       visits.length === 0
@@ -4210,6 +4242,18 @@ function openPatientHistoryModal(patientId) {
                   .join('')
           }
         </div>
+        ${
+          visits.length > 0
+            ? `
+        <div style="margin-bottom:16px;padding:12px;border:1px solid var(--border);border-radius:10px;background:#fff;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <strong style="font-size:13.5px;">Vitals History Trends</strong>
+            <span class="badge badge-teal">${visits.length} Visit${visits.length === 1 ? '' : 's'}</span>
+          </div>
+          ${renderVitalsChartsHtml(visits)}
+        </div>`
+            : ''
+        }
         ${
           visits.length === 0
             ? `<div class="empty-state">No consultations recorded for this patient yet.</div>`

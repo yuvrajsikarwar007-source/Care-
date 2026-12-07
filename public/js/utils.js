@@ -346,3 +346,218 @@ export function hydrateIcons() {
     }
   });
 }
+
+function parseFirstNumber(str) {
+  const m = String(str || '').match(/(\d+(?:\.\d+)?)/);
+  return m ? Number(m[1]) : null;
+}
+
+function parseBpReading(str) {
+  const m = String(str || '').match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  return {
+    systolic: Number(m[1]),
+    diastolic: Number(m[2]),
+  };
+}
+
+export function extractVitalsHistory(visits = []) {
+  const sorted = [...(visits || [])].sort(
+    (a, b) => new Date(a.visitDate || 0) - new Date(b.visitDate || 0)
+  );
+
+  const bp = [];
+  const temp = [];
+  const pulse = [];
+  const spo2 = [];
+
+  for (const v of sorted) {
+    const vit = v?.vitals || {};
+    const label = formatDate(v.visitDate);
+    const disease = v.disease || 'Consultation';
+
+    if (vit.bp) {
+      const parsed = parseBpReading(vit.bp);
+      if (parsed) {
+        bp.push({
+          date: v.visitDate,
+          label,
+          disease,
+          raw: String(vit.bp).trim(),
+          systolic: parsed.systolic,
+          diastolic: parsed.diastolic,
+        });
+      }
+    }
+    if (vit.temp) {
+      const val = parseFirstNumber(vit.temp);
+      if (val !== null) {
+        temp.push({ date: v.visitDate, label, disease, raw: String(vit.temp).trim(), value: val });
+      }
+    }
+    if (vit.pulse) {
+      const val = parseFirstNumber(vit.pulse);
+      if (val !== null) {
+        pulse.push({ date: v.visitDate, label, disease, raw: String(vit.pulse).trim(), value: val });
+      }
+    }
+    if (vit.spo2) {
+      const val = parseFirstNumber(vit.spo2);
+      if (val !== null) {
+        spo2.push({ date: v.visitDate, label, disease, raw: String(vit.spo2).trim(), value: val });
+      }
+    }
+  }
+
+  return {
+    bp,
+    temp,
+    pulse,
+    spo2,
+    totalReadings: bp.length + temp.length + pulse.length + spo2.length,
+  };
+}
+
+function buildTrendSvg({ seriesList, pointsCount, labels, height = 138, width = 320, padX = 22, padY = 18 }) {
+  const allVals = seriesList.flatMap((s) => s.values);
+  let minVal = Math.min(...allVals);
+  let maxVal = Math.max(...allVals);
+  if (minVal === maxVal) {
+    minVal = minVal - 5;
+    maxVal = maxVal + 5;
+  } else {
+    const span = maxVal - minVal;
+    minVal = Math.floor(minVal - span * 0.15);
+    maxVal = Math.ceil(maxVal + span * 0.15);
+  }
+
+  const innerW = width - padX * 2;
+  const innerH = height - padY * 2;
+  const xFor = (idx) =>
+    pointsCount <= 1 ? width / 2 : padX + (idx / (pointsCount - 1)) * innerW;
+  const yFor = (val) =>
+    padY + innerH - ((val - minVal) / (maxVal - minVal || 1)) * innerH;
+
+  const gridLines = [0, 0.5, 1]
+    .map((ratio) => {
+      const y = (padY + ratio * innerH).toFixed(1);
+      return `<line x1="${padX}" y1="${y}" x2="${width - padX}" y2="${y}" stroke="#e2e8f0" stroke-dasharray="3 3" stroke-width="1" />`;
+    })
+    .join('');
+
+  const seriesMarkup = seriesList
+    .map((s) => {
+      const coords = s.values.map((val, idx) => ({
+        x: xFor(idx),
+        y: yFor(val),
+        val,
+        meta: s.meta[idx],
+      }));
+      const polyPoints = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+      const areaMarkup =
+        s.fill && coords.length > 1
+          ? `<polygon points="${coords[0].x.toFixed(1)},${(padY + innerH).toFixed(1)} ${polyPoints} ${coords[coords.length - 1].x.toFixed(1)},${(padY + innerH).toFixed(1)}" fill="${s.fill}" />`
+          : '';
+      const lineMarkup =
+        coords.length > 1
+          ? `<polyline fill="none" stroke="${s.color}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" points="${polyPoints}" />`
+          : `<line x1="${padX}" y1="${coords[0].y.toFixed(1)}" x2="${width - padX}" y2="${coords[0].y.toFixed(1)}" stroke="${s.color}" stroke-width="1.5" stroke-dasharray="4 4" opacity="0.55" />`;
+      const dotsMarkup = coords
+        .map(
+          (c) => `
+          <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${coords.length === 1 ? 5.5 : 4}" fill="#ffffff" stroke="${s.color}" stroke-width="2.4">
+            <title>${escapeHtml(c.meta.label)}: ${escapeHtml(c.meta.raw)} (${escapeHtml(c.meta.disease)})</title>
+          </circle>
+        `
+        )
+        .join('');
+
+      return `${areaMarkup}${lineMarkup}${dotsMarkup}`;
+    })
+    .join('');
+
+  const firstLabel = labels[0] || '';
+  const lastLabel = labels.length > 1 ? labels[labels.length - 1] : '';
+
+  return `
+    <svg class="vitals-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Vitals trend chart">
+      ${gridLines}
+      <text x="${padX}" y="${padY - 5}" font-size="9.5" fill="#64748b">${maxVal}</text>
+      <text x="${padX}" y="${padY + innerH + 12}" font-size="9.5" fill="#64748b">${minVal}</text>
+      ${seriesMarkup}
+      ${
+        lastLabel
+          ? `<text x="${padX + 26}" y="${height - 3}" font-size="9.5" fill="#64748b">${escapeHtml(firstLabel)}</text>
+             <text x="${width - padX}" y="${height - 3}" font-size="9.5" fill="#64748b" text-anchor="end">${escapeHtml(lastLabel)}</text>`
+          : `<text x="${width / 2}" y="${height - 3}" font-size="9.5" fill="#64748b" text-anchor="middle">${escapeHtml(firstLabel)}</text>`
+      }
+    </svg>
+  `;
+}
+
+function renderSingleVitalCard({ title, unit, points, color, fill, isBp = false }) {
+  if (!points || points.length === 0) {
+    return `
+      <div class="vitals-chart-card">
+        <div class="vitals-chart-head">
+          <div>
+            <strong>${escapeHtml(title)}</strong>
+            <span class="vitals-chart-unit">${escapeHtml(unit)}</span>
+          </div>
+          <span class="badge badge-slate">No data</span>
+        </div>
+        <div class="vitals-chart-empty">No ${escapeHtml(title.toLowerCase())} readings recorded yet.</div>
+      </div>
+    `;
+  }
+
+  const latest = points[points.length - 1];
+  const labels = points.map((p) => p.label);
+  const seriesList = isBp
+    ? [
+        { color: '#be123c', fill: 'rgba(190, 18, 60, 0.08)', values: points.map((p) => p.systolic), meta: points },
+        { color: '#0284c7', fill: 'rgba(2, 132, 199, 0.08)', values: points.map((p) => p.diastolic), meta: points },
+      ]
+    : [{ color, fill, values: points.map((p) => p.value), meta: points }];
+
+  return `
+    <div class="vitals-chart-card">
+      <div class="vitals-chart-head">
+        <div>
+          <strong>${escapeHtml(title)}</strong>
+          <span class="vitals-chart-unit">${escapeHtml(unit)}</span>
+        </div>
+        <span class="badge badge-teal">Latest: ${escapeHtml(latest.raw)}</span>
+      </div>
+      ${
+        isBp
+          ? `<div class="vitals-legend">
+              <span><i style="background:#be123c;"></i> Systolic</span>
+              <span><i style="background:#0284c7;"></i> Diastolic</span>
+              <span style="margin-left:auto;color:var(--text-muted);">${points.length} reading${points.length === 1 ? '' : 's'}</span>
+            </div>`
+          : `<div class="vitals-legend">
+              <span><i style="background:${color};"></i> ${escapeHtml(title)}</span>
+              <span style="margin-left:auto;color:var(--text-muted);">${points.length} reading${points.length === 1 ? '' : 's'}</span>
+            </div>`
+      }
+      ${buildTrendSvg({ seriesList, pointsCount: points.length, labels })}
+    </div>
+  `;
+}
+
+export function renderVitalsChartsHtml(visits = []) {
+  const history = extractVitalsHistory(visits);
+  if (history.totalReadings === 0) {
+    return `<div style="font-size:12.5px;color:var(--text-muted);padding:8px 0;">No vitals (BP, Temp, Pulse, SpO2) recorded across visits yet.</div>`;
+  }
+
+  return `
+    <div class="vitals-chart-grid">
+      ${renderSingleVitalCard({ title: 'Blood Pressure', unit: 'mmHg', points: history.bp, isBp: true })}
+      ${renderSingleVitalCard({ title: 'Temperature', unit: '°F / °C', points: history.temp, color: '#d97706', fill: 'rgba(217, 119, 6, 0.12)' })}
+      ${renderSingleVitalCard({ title: 'Pulse Rate', unit: 'bpm', points: history.pulse, color: '#0f766e', fill: 'rgba(15, 118, 110, 0.12)' })}
+      ${renderSingleVitalCard({ title: 'SpO2', unit: '%', points: history.spo2, color: '#15803d', fill: 'rgba(21, 128, 61, 0.12)' })}
+    </div>
+  `;
+}
