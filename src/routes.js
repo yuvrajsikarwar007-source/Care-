@@ -254,6 +254,157 @@ function getVisitAdherenceRows(db, visitId, clinicId) {
     }));
 }
 
+const PAYMENT_METHODS = new Set(['Cash', 'UPI', 'Card', 'Insurance', 'Online']);
+
+function mapVisitInvoice(row) {
+  if (!row) return null;
+  let testCharges = [];
+  try {
+    const parsed = JSON.parse(row.test_charges_json || '[]');
+    if (Array.isArray(parsed)) {
+      testCharges = parsed.map((t) => ({
+        testName: String(t?.testName || '').trim(),
+        amount: Math.max(0, Number(t?.amount) || 0),
+      }));
+    }
+  } catch {
+    testCharges = [];
+  }
+  const testsTotal = testCharges.reduce((sum, t) => sum + t.amount, 0);
+  return {
+    id: row.id,
+    clinicId: row.clinic_id,
+    visitId: row.visit_id,
+    patientId: row.patient_id,
+    invoiceNumber: row.invoice_number,
+    consultationFee: Number(row.consultation_fee) || 0,
+    testCharges,
+    testsTotal,
+    otherCharges: Number(row.other_charges) || 0,
+    discount: Number(row.discount) || 0,
+    totalAmount: Number(row.total_amount) || 0,
+    paymentStatus: row.payment_status === 'Paid' ? 'Paid' : 'Pending',
+    paymentMethod: row.payment_method || 'Cash',
+    paidAt: row.paid_at || '',
+    notes: row.notes || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function getVisitInvoice(db, visitId, clinicId) {
+  const row = db
+    .prepare('SELECT * FROM visit_invoices WHERE visit_id = ? AND clinic_id = ? LIMIT 1')
+    .get(visitId, clinicId);
+  return mapVisitInvoice(row);
+}
+
+function upsertVisitInvoice(db, { clinicId, visitId, patientId, body, partial = false }) {
+  const existing = db
+    .prepare('SELECT * FROM visit_invoices WHERE visit_id = ? AND clinic_id = ? LIMIT 1')
+    .get(visitId, clinicId);
+  const existingMapped = mapVisitInvoice(existing);
+  const input = body && typeof body === 'object' ? body : {};
+
+  const consultationFee =
+    input.consultationFee !== undefined
+      ? Math.max(0, Number(input.consultationFee) || 0)
+      : existingMapped?.consultationFee || 0;
+
+  let testCharges = existingMapped?.testCharges || [];
+  if (Array.isArray(input.testCharges)) {
+    testCharges = input.testCharges
+      .map((t) => ({
+        testName: String(t?.testName || t?.name || '').trim(),
+        amount: Math.max(0, Number(t?.amount) || 0),
+      }))
+      .filter((t) => t.testName);
+  }
+
+  const otherCharges =
+    input.otherCharges !== undefined
+      ? Math.max(0, Number(input.otherCharges) || 0)
+      : existingMapped?.otherCharges || 0;
+  const discount =
+    input.discount !== undefined
+      ? Math.max(0, Number(input.discount) || 0)
+      : existingMapped?.discount || 0;
+
+  const testsTotal = testCharges.reduce((sum, t) => sum + t.amount, 0);
+  const totalAmount = Math.max(
+    0,
+    Number((consultationFee + testsTotal + otherCharges - discount).toFixed(2))
+  );
+
+  let paymentStatus;
+  if (input.paymentStatus !== undefined) {
+    paymentStatus = input.paymentStatus === 'Paid' ? 'Paid' : 'Pending';
+  } else if (partial && existingMapped) {
+    paymentStatus = existingMapped.paymentStatus === 'Paid' ? 'Pending' : 'Paid';
+  } else {
+    paymentStatus = existingMapped?.paymentStatus || 'Pending';
+  }
+
+  const paymentMethod =
+    input.paymentMethod !== undefined && PAYMENT_METHODS.has(input.paymentMethod)
+      ? input.paymentMethod
+      : existingMapped?.paymentMethod || 'Cash';
+
+  const now = new Date().toISOString();
+  const paidAt =
+    paymentStatus === 'Paid'
+      ? input.paidAt || existingMapped?.paidAt || now
+      : '';
+  const notes =
+    input.notes !== undefined
+      ? String(input.notes || '').trim()
+      : existingMapped?.notes || '';
+
+  const invoiceId = existing?.id || uid('inv');
+  const invoiceNumber =
+    existing?.invoice_number ||
+    `INV-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+  const createdAt = existing?.created_at || now;
+
+  db.prepare(`
+    INSERT INTO visit_invoices (
+      id, clinic_id, visit_id, patient_id, invoice_number, consultation_fee, test_charges_json,
+      other_charges, discount, total_amount, payment_status, payment_method, paid_at, notes, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(visit_id) DO UPDATE SET
+      consultation_fee = excluded.consultation_fee,
+      test_charges_json = excluded.test_charges_json,
+      other_charges = excluded.other_charges,
+      discount = excluded.discount,
+      total_amount = excluded.total_amount,
+      payment_status = excluded.payment_status,
+      payment_method = excluded.payment_method,
+      paid_at = excluded.paid_at,
+      notes = excluded.notes,
+      updated_at = excluded.updated_at
+  `).run(
+    invoiceId,
+    clinicId,
+    visitId,
+    patientId,
+    invoiceNumber,
+    consultationFee,
+    JSON.stringify(testCharges),
+    otherCharges,
+    discount,
+    totalAmount,
+    paymentStatus,
+    paymentMethod,
+    paidAt,
+    notes,
+    createdAt,
+    now
+  );
+
+  return getVisitInvoice(db, visitId, clinicId);
+}
+
 function getVisitMessageRows(db, visitId, clinicId) {
   return db
     .prepare(`
@@ -589,6 +740,7 @@ function hydrateVisits(db, clinicId, visitRows, uploadBasePath = '/api/uploads')
       })),
       adherence: getVisitAdherenceRows(db, row.id, rowClinicId),
       messages: getVisitMessageRows(db, row.id, rowClinicId),
+      invoice: getVisitInvoice(db, row.id, rowClinicId),
     };
   });
 }
@@ -1491,6 +1643,14 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
         insertVisitTests(db, clinicId, visitId, tests);
         insertVisitMedicines(db, clinicId, visitId, medicines);
+        if (body.invoice && typeof body.invoice === 'object') {
+          upsertVisitInvoice(db, {
+            clinicId,
+            visitId,
+            patientId,
+            body: body.invoice,
+          });
+        }
 
         db.exec('COMMIT');
       } catch (err) {
@@ -1587,6 +1747,15 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
           syncVisitMedicines(db, clinicId, visitId, body.medicines);
         }
 
+        if (body.invoice && typeof body.invoice === 'object') {
+          upsertVisitInvoice(db, {
+            clinicId,
+            visitId,
+            patientId: existing.patient_id,
+            body: body.invoice,
+          });
+        }
+
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
@@ -1626,6 +1795,28 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       const savedMessage = messages[messages.length - 1];
       emitSyncForClinicPatientId(db, clinicId, visitRow.patient_id, 'messages');
       return sendJson(res, 201, { message: savedMessage, messages });
+    }
+
+    const visitInvoiceMatch = pathname.match(/^\/api\/visits\/([^/]+)\/invoice$/);
+    if (visitInvoiceMatch && (method === 'PUT' || method === 'PATCH')) {
+      const visitId = decodeURIComponent(visitInvoiceMatch[1]);
+      const visitRow = db
+        .prepare('SELECT id, patient_id FROM visits WHERE id = ? AND clinic_id = ?')
+        .get(visitId, clinicId);
+      if (!visitRow) {
+        return sendJson(res, 404, { error: 'Consultation visit not found in your clinic workspace.' });
+      }
+
+      const body = await readJsonBody(req);
+      const invoice = upsertVisitInvoice(db, {
+        clinicId,
+        visitId,
+        patientId: visitRow.patient_id,
+        body,
+        partial: method === 'PATCH',
+      });
+      emitSyncForClinicPatientId(db, clinicId, visitRow.patient_id, 'invoices');
+      return sendJson(res, 200, { invoice });
     }
 
     const testMatch = pathname.match(/^\/api\/visits\/([^/]+)\/tests\/([^/]+)$/);

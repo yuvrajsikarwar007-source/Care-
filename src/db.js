@@ -208,6 +208,25 @@ function createDatabase(dbPath = path.join(DATA_DIR, 'carepulse.db')) {
       message TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS visit_invoices (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+      visit_id TEXT NOT NULL UNIQUE REFERENCES visits(id) ON DELETE CASCADE,
+      patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+      invoice_number TEXT NOT NULL,
+      consultation_fee REAL NOT NULL DEFAULT 0,
+      test_charges_json TEXT NOT NULL DEFAULT '[]',
+      other_charges REAL NOT NULL DEFAULT 0,
+      discount REAL NOT NULL DEFAULT 0,
+      total_amount REAL NOT NULL DEFAULT 0,
+      payment_status TEXT NOT NULL DEFAULT 'Pending',
+      payment_method TEXT NOT NULL DEFAULT 'Cash',
+      paid_at TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Safe migrations for existing carepulse.db files
@@ -557,6 +576,86 @@ function seedPatientDemoData(db) {
         'Dr. Aarav Mehta, MD',
         'Yes — if your temperature remains normal for 24 hours without fever, you can stop Paracetamol and continue rest and hydration.',
         t2
+      );
+    }
+  }
+
+  const invCount = db.prepare('SELECT COUNT(*) AS cnt FROM visit_invoices').get();
+  if (!invCount || invCount.cnt === 0) {
+    const nowIso = new Date().toISOString();
+    const insertInv = db.prepare(`
+      INSERT INTO visit_invoices (
+        id, clinic_id, visit_id, patient_id, invoice_number, consultation_fee, test_charges_json,
+        other_charges, discount, total_amount, payment_status, payment_method, paid_at, notes, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    if (db.prepare("SELECT id FROM visits WHERE id = 'vis_1'").get()) {
+      insertInv.run(
+        'inv_demo_1',
+        'clinic_citycare',
+        'vis_1',
+        'pat_rohan',
+        'INV-2026-1001',
+        500,
+        JSON.stringify([
+          { testName: 'Complete Blood Count (CBC)', amount: 350 },
+          { testName: 'Dengue NS1 Antigen', amount: 600 },
+        ]),
+        0,
+        0,
+        1450,
+        'Pending',
+        'UPI',
+        '',
+        'Payable at clinic desk or before follow-up',
+        nowIso,
+        nowIso
+      );
+    }
+    if (db.prepare("SELECT id FROM visits WHERE id = 'vis_2'").get()) {
+      insertInv.run(
+        'inv_demo_2',
+        'clinic_citycare',
+        'vis_2',
+        'pat_ananya',
+        'INV-2026-1002',
+        600,
+        JSON.stringify([
+          { testName: 'HbA1c', amount: 550 },
+          { testName: 'Fasting Blood Glucose', amount: 150 },
+          { testName: 'Lipid Profile', amount: 700 },
+        ]),
+        0,
+        0,
+        2000,
+        'Paid',
+        'UPI',
+        nowIso,
+        'Paid in full via UPI',
+        nowIso,
+        nowIso
+      );
+    }
+    if (db.prepare("SELECT id FROM visits WHERE id = 'vis_3'").get()) {
+      insertInv.run(
+        'inv_demo_3',
+        'clinic_sunrise',
+        'vis_3',
+        'pat_vikram',
+        'INV-2026-1003',
+        700,
+        JSON.stringify([{ testName: 'Liver Function Test (LFT)', amount: 650 }]),
+        0,
+        0,
+        1350,
+        'Paid',
+        'Card',
+        nowIso,
+        'Outpatient bill settled at reception',
+        nowIso,
+        nowIso
       );
     }
   }

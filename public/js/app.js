@@ -48,6 +48,7 @@ import {
   updateVisit,
   deleteVisit,
   toggleVisitTestStatus,
+  saveVisitInvoice,
 } from './store.js';
 import {
   escapeHtml,
@@ -56,6 +57,7 @@ import {
   toLocalDateTimeInputValue,
   formatCountdown,
   formatBytes,
+  formatCurrency,
   showToast,
   buildMedicineSchedule,
   adherenceDoseKey,
@@ -111,6 +113,15 @@ function createEmptyDraft(patientId = '') {
         notes: '',
       },
     ],
+    invoice: {
+      consultationFee: '',
+      testCharges: [],
+      otherCharges: '',
+      discount: '',
+      paymentStatus: 'Pending',
+      paymentMethod: 'Cash',
+      notes: '',
+    },
   };
 }
 
@@ -521,6 +532,14 @@ function renderPatientOverview(container, acc, dash) {
   );
   const totalMeds = visits.reduce((sum, v) => sum + (v.medicines?.length || 0), 0);
   const todaySchedule = latestVisit ? buildMedicineSchedule(latestVisit)[0] : null;
+  const paidBillsTotal = visits.reduce(
+    (sum, v) => sum + (v.invoice?.paymentStatus === 'Paid' ? v.invoice.totalAmount : 0),
+    0
+  );
+  const pendingBillsTotal = visits.reduce(
+    (sum, v) => sum + (v.invoice && v.invoice.paymentStatus !== 'Paid' ? v.invoice.totalAmount : 0),
+    0
+  );
 
   container.innerHTML = `
     ${
@@ -574,9 +593,11 @@ function renderPatientOverview(container, acc, dash) {
         <div class="stat-hint">${allTests.filter((t) => t.status !== 'Completed').length} pending</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Prescribed Medicines</div>
-        <div class="stat-value">${totalMeds}</div>
-        <div class="stat-hint">With time &amp; food schedule</div>
+        <div class="stat-label">Billing &amp; Invoices</div>
+        <div class="stat-value" style="font-size:21px;">${escapeHtml(formatCurrency(paidBillsTotal + pendingBillsTotal))}</div>
+        <div class="stat-hint">
+          ${escapeHtml(formatCurrency(paidBillsTotal))} paid · ${escapeHtml(formatCurrency(pendingBillsTotal))} pending
+        </div>
       </div>
     </div>
 
@@ -599,6 +620,11 @@ function renderPatientOverview(container, acc, dash) {
                   <button class="btn btn-secondary btn-sm" id="openLatestChatBtn">
                     Follow-Up Q&amp;A (${(latestVisit.messages || []).length})
                   </button>
+                  ${
+                    latestVisit.invoice
+                      ? `<button class="btn btn-secondary btn-sm" id="openLatestReceiptBtn">Receipt</button>`
+                      : ''
+                  }
                   <button class="btn btn-secondary btn-sm" id="openLatestRxBtn">Print / View Rx</button>
                 </div>
               </div>
@@ -616,6 +642,14 @@ function renderPatientOverview(container, acc, dash) {
                   <div style="font-size:12.5px;margin-top:4px;">
                     <strong>${escapeHtml(latestVisit.doctor.clinicName)}</strong> — ${escapeHtml(latestVisit.doctor.clinicAddress || '')} (${escapeHtml(latestVisit.doctor.clinicPhone || '')})
                   </div>
+                  ${
+                    latestVisit.invoice
+                      ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;">
+                          <span><strong>Bill (${escapeHtml(latestVisit.invoice.invoiceNumber)}):</strong> ${escapeHtml(formatCurrency(latestVisit.invoice.totalAmount))}</span>
+                          <span class="badge ${latestVisit.invoice.paymentStatus === 'Paid' ? 'badge-green' : 'badge-amber'}">${escapeHtml(latestVisit.invoice.paymentStatus)}</span>
+                        </div>`
+                      : ''
+                  }
                 </div>
 
                 <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px;">Recommended Tests</div>
@@ -719,6 +753,9 @@ function renderPatientOverview(container, acc, dash) {
   });
   container.querySelector('#openLatestRxBtn')?.addEventListener('click', () => {
     if (latestVisit) openPatientRxModal(acc, latestVisit);
+  });
+  container.querySelector('#openLatestReceiptBtn')?.addEventListener('click', () => {
+    if (latestVisit) openPatientReceiptModal(acc, latestVisit);
   });
   container.querySelector('#openLatestChatBtn')?.addEventListener('click', () => {
     if (latestVisit) openVisitChatModal(latestVisit.id, 'patient');
@@ -981,6 +1018,11 @@ function renderPatientRecords(container, acc, dash) {
               Follow-Up Q&amp;A (${(v.messages || []).length})
             </button>
             ${
+              v.invoice
+                ? `<button class="btn btn-secondary btn-sm" data-pat-receipt="${escapeHtml(v.id)}">Print Receipt</button>`
+                : ''
+            }
+            ${
               v.uploadedRx
                 ? `<button class="btn btn-secondary btn-sm" data-pat-upload="${escapeHtml(v.id)}">View Uploaded Rx</button>`
                 : ''
@@ -1050,6 +1092,25 @@ function renderPatientRecords(container, acc, dash) {
           ${
             v.nextAppointmentAt
               ? `<div style="margin-top:10px;font-size:13px;"><span class="badge badge-teal">Next Appointment: ${escapeHtml(formatDateTime(v.nextAppointmentAt))}</span> ${escapeHtml(v.nextAppointmentNotes || '')}</div>`
+              : ''
+          }
+          ${
+            v.invoice
+              ? `<div style="margin-top:10px;padding:9px 12px;background:#fff;border:1px solid var(--border);border-radius:8px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;">
+                  <div>
+                    <strong>Invoice ${escapeHtml(v.invoice.invoiceNumber)}:</strong>
+                    ${escapeHtml(formatCurrency(v.invoice.totalAmount))}
+                    <span class="badge ${v.invoice.paymentStatus === 'Paid' ? 'badge-green' : 'badge-amber'}" style="margin-left:6px;">
+                      ${escapeHtml(v.invoice.paymentStatus)}
+                    </span>
+                    <span style="font-size:12px;color:var(--text-muted);margin-left:6px;">
+                      (Consult: ${escapeHtml(formatCurrency(v.invoice.consultationFee))}${
+                        v.invoice.testsTotal > 0 ? ` + Tests: ${escapeHtml(formatCurrency(v.invoice.testsTotal))}` : ''
+                      })
+                    </span>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" data-pat-receipt="${escapeHtml(v.id)}">View / Print Receipt</button>
+                </div>`
               : ''
           }
           ${
@@ -1153,6 +1214,12 @@ function renderPatientRecords(container, acc, dash) {
     btn.addEventListener('click', () => {
       const visit = visits.find((item) => item.id === btn.dataset.patPrint);
       if (visit) openPatientRxModal(acc, visit);
+    })
+  );
+  container.querySelectorAll('[data-pat-receipt]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const visit = visits.find((item) => item.id === btn.dataset.patReceipt);
+      if (visit) openPatientReceiptModal(acc, visit);
     })
   );
 }
@@ -1420,6 +1487,24 @@ function openPatientRxModal(acc, visit) {
   renderPrintableRxModal(clinicObj, patObj, visit);
 }
 
+function openPatientReceiptModal(acc, visit) {
+  const clinicObj = {
+    name: visit.doctor.clinicName,
+    address: visit.doctor.clinicAddress,
+    phone: visit.doctor.clinicPhone,
+    doctorName: visit.doctor.name,
+    specialization: visit.doctor.specialization,
+    regNo: visit.doctor.regNo,
+  };
+  const patObj = {
+    fullName: acc.fullName,
+    age: acc.age,
+    gender: acc.gender,
+    phone: acc.phone,
+  };
+  renderPrintableReceiptModal(clinicObj, patObj, visit);
+}
+
 /* ---------------- Doctor Sidebar & Topbar ---------------- */
 
 function renderSidebar() {
@@ -1509,6 +1594,20 @@ function loadVisitIntoDraft(visit) {
             notes: m.notes || '',
           }))
         : createEmptyDraft().medicines,
+    invoice: visit.invoice
+      ? {
+          consultationFee: String(visit.invoice.consultationFee ?? ''),
+          testCharges: (visit.invoice.testCharges || []).map((t) => ({
+            testName: t.testName,
+            amount: String(t.amount ?? ''),
+          })),
+          otherCharges: visit.invoice.otherCharges ? String(visit.invoice.otherCharges) : '',
+          discount: visit.invoice.discount ? String(visit.invoice.discount) : '',
+          paymentStatus: visit.invoice.paymentStatus || 'Pending',
+          paymentMethod: visit.invoice.paymentMethod || 'Cash',
+          notes: visit.invoice.notes || '',
+        }
+      : createEmptyDraft().invoice,
   };
 }
 
@@ -1554,7 +1653,17 @@ function renderDashboard(container) {
     (sum, v) => sum + v.tests.filter((t) => t.status !== 'Completed').length,
     0
   );
-  const uploadedRxCount = visits.filter((v) => Boolean(v.uploadedRx)).length;
+  const paidRevenue = visits.reduce(
+    (sum, v) => sum + (v.invoice?.paymentStatus === 'Paid' ? v.invoice.totalAmount : 0),
+    0
+  );
+  const pendingBilling = visits.reduce(
+    (sum, v) => sum + (v.invoice && v.invoice.paymentStatus !== 'Paid' ? v.invoice.totalAmount : 0),
+    0
+  );
+  const pendingInvoicesCount = visits.filter(
+    (v) => v.invoice && v.invoice.paymentStatus !== 'Paid'
+  ).length;
 
   container.innerHTML = `
     <div class="stats-grid">
@@ -1574,9 +1683,9 @@ function renderDashboard(container) {
         <div class="stat-hint">Ordered &amp; awaiting results</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Uploaded Prescriptions</div>
-        <div class="stat-value">${uploadedRxCount}</div>
-        <div class="stat-hint">Stored securely on server</div>
+        <div class="stat-label">Billing Revenue</div>
+        <div class="stat-value" style="font-size:21px;">${escapeHtml(formatCurrency(paidRevenue))}</div>
+        <div class="stat-hint">${escapeHtml(formatCurrency(pendingBilling))} pending (${pendingInvoicesCount} bill${pendingInvoicesCount === 1 ? '' : 's'})</div>
       </div>
     </div>
 
@@ -1632,6 +1741,20 @@ function renderDashboard(container) {
                                   ? `<span class="badge badge-blue" style="margin-top:4px;">Rx Attached</span>`
                                   : ''
                               }
+                              ${
+                                v.invoice
+                                  ? `<div style="margin-top:4px;">
+                                      <button
+                                        class="badge ${v.invoice.paymentStatus === 'Paid' ? 'badge-green' : 'badge-amber'}"
+                                        style="border:none;cursor:pointer;"
+                                        title="Click to toggle Paid / Pending"
+                                        data-dash-toggle-pay="${escapeHtml(v.id)}"
+                                      >
+                                        ${escapeHtml(formatCurrency(v.invoice.totalAmount))} · ${escapeHtml(v.invoice.paymentStatus)}
+                                      </button>
+                                    </div>`
+                                  : ''
+                              }
                             </td>
                             <td>
                               <span class="badge ${pendingTests > 0 ? 'badge-amber' : 'badge-green'}">
@@ -1654,6 +1777,7 @@ function renderDashboard(container) {
                             <td>
                               <div style="display:flex;gap:6px;flex-wrap:wrap;">
                                 <button class="btn btn-secondary btn-sm" data-open-visit="${escapeHtml(v.id)}">View Rx</button>
+                                <button class="btn btn-secondary btn-sm" data-open-receipt="${escapeHtml(v.id)}">${v.invoice ? 'Receipt' : '+ Bill'}</button>
                                 <button class="btn btn-secondary btn-sm" data-doc-chat="${escapeHtml(v.id)}">
                                   Q&amp;A (${(v.messages || []).length})${
                                     (v.messages || []).length > 0 &&
@@ -1720,6 +1844,23 @@ function renderDashboard(container) {
   container.querySelector('[data-action="open-add-patient"]')?.addEventListener('click', () => openPatientFormModal());
   container.querySelectorAll('[data-open-visit]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-open-receipt]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const v = getClinicVisits().find((item) => item.id === btn.dataset.openReceipt);
+      if (v?.invoice) openVisitReceiptModal(v.id);
+      else if (v) openInvoiceEditorModal(v.id);
+    })
+  );
+  container.querySelectorAll('[data-dash-toggle-pay]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        const updated = await saveVisitInvoice(btn.dataset.dashTogglePay, {}, 'PATCH');
+        showToast(`Invoice marked ${updated.paymentStatus}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
   );
   container.querySelectorAll('[data-doc-chat]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitChatModal(btn.dataset.docChat, 'doctor'))
@@ -2362,6 +2503,14 @@ function renderConsultation(container) {
           </div>
         </div>
 
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="step-num">7</span> Billing, Consultation Fee &amp; Test Charges</h2>
+            <span id="consultBillingTotal" class="badge badge-teal">Total: ${escapeHtml(formatCurrency(computeDraftBillingSummary().totalAmount))}</span>
+          </div>
+          <div class="card-body" id="consultBillingBody"></div>
+        </div>
+
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
           <button type="button" class="btn btn-secondary" id="resetDraftBtn">
             ${isEditing ? 'Cancel Edit' : 'Clear Form'}
@@ -2386,9 +2535,151 @@ function renderConsultation(container) {
   renderUploadPreview();
   renderTestsBuilder();
   renderMedsBuilder();
+  renderConsultationBilling();
   renderAllergyAlerts();
   renderConsultationPastReports();
   renderLivePreview();
+}
+
+function syncDraftTestCharges() {
+  const existingMap = new Map(
+    (draft.invoice.testCharges || []).map((t) => [String(t.testName || '').toLowerCase(), t.amount])
+  );
+  const validTestNames = draft.tests.map((t) => t.name.trim()).filter(Boolean);
+  draft.invoice.testCharges = validTestNames.map((name) => ({
+    testName: name,
+    amount: existingMap.get(name.toLowerCase()) ?? '',
+  }));
+}
+
+function computeDraftBillingSummary() {
+  const inv = draft.invoice || {};
+  const consultationFee = Math.max(0, Number(inv.consultationFee) || 0);
+  const testCharges = (inv.testCharges || []).map((t) => ({
+    testName: t.testName,
+    amount: Math.max(0, Number(t.amount) || 0),
+  }));
+  const testsTotal = testCharges.reduce((sum, t) => sum + t.amount, 0);
+  const otherCharges = Math.max(0, Number(inv.otherCharges) || 0);
+  const discount = Math.max(0, Number(inv.discount) || 0);
+  const totalAmount = Math.max(0, Number((consultationFee + testsTotal + otherCharges - discount).toFixed(2)));
+  return {
+    consultationFee,
+    testCharges,
+    testsTotal,
+    otherCharges,
+    discount,
+    totalAmount,
+    paymentStatus: inv.paymentStatus === 'Paid' ? 'Paid' : 'Pending',
+    paymentMethod: inv.paymentMethod || 'Cash',
+    notes: inv.notes || '',
+  };
+}
+
+function updateConsultBillingTotalBadge() {
+  const badge = document.getElementById('consultBillingTotal');
+  if (badge) {
+    badge.textContent = `Total: ${formatCurrency(computeDraftBillingSummary().totalAmount)}`;
+  }
+}
+
+function renderConsultationBilling() {
+  const body = document.getElementById('consultBillingBody');
+  if (!body) return;
+  syncDraftTestCharges();
+  const inv = draft.invoice;
+
+  body.innerHTML = `
+    <div class="form-grid-4">
+      <div class="field">
+        <label for="billConsultFee">Consultation Fee (₹)</label>
+        <input id="billConsultFee" type="number" min="0" step="10" placeholder="e.g., 500" value="${escapeHtml(inv.consultationFee)}" />
+      </div>
+      <div class="field">
+        <label for="billOtherCharges">Other Charges (₹)</label>
+        <input id="billOtherCharges" type="number" min="0" step="10" placeholder="0" value="${escapeHtml(inv.otherCharges)}" />
+      </div>
+      <div class="field">
+        <label for="billDiscount">Discount (₹)</label>
+        <input id="billDiscount" type="number" min="0" step="10" placeholder="0" value="${escapeHtml(inv.discount)}" />
+      </div>
+      <div class="field">
+        <label for="billPayStatus">Payment Status</label>
+        <select id="billPayStatus">
+          <option ${inv.paymentStatus === 'Pending' ? 'selected' : ''}>Pending</option>
+          <option ${inv.paymentStatus === 'Paid' ? 'selected' : ''}>Paid</option>
+        </select>
+      </div>
+    </div>
+
+    ${
+      inv.testCharges.length > 0
+        ? `
+          <div style="margin-top:12px;">
+            <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:6px;">Lab Test Charges (from Step 4)</div>
+            <div class="form-grid">
+              ${inv.testCharges
+                .map(
+                  (tc, idx) => `
+                  <div class="field">
+                    <label>${escapeHtml(tc.testName)} (₹)</label>
+                    <input type="number" min="0" step="10" placeholder="e.g., 350" data-bill-test-idx="${idx}" value="${escapeHtml(tc.amount)}" />
+                  </div>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+        : ''
+    }
+
+    <div class="form-grid" style="margin-top:12px;">
+      <div class="field">
+        <label for="billPayMethod">Payment Method</label>
+        <select id="billPayMethod">
+          ${['Cash', 'UPI', 'Card', 'Insurance', 'Online']
+            .map((m) => `<option ${inv.paymentMethod === m ? 'selected' : ''}>${m}</option>`)
+            .join('')}
+        </select>
+      </div>
+      <div class="field">
+        <label for="billNotes">Billing / Receipt Note</label>
+        <input id="billNotes" type="text" placeholder="e.g., Paid at reception desk" value="${escapeHtml(inv.notes)}" />
+      </div>
+    </div>
+  `;
+  updateConsultBillingTotalBadge();
+
+  const bindField = (id, key) => {
+    const el = body.querySelector(id);
+    if (!el) return;
+    const handler = (e) => {
+      draft.invoice[key] = e.target.value;
+      updateConsultBillingTotalBadge();
+      renderLivePreview();
+    };
+    el.addEventListener('input', handler);
+    el.addEventListener('change', handler);
+  };
+
+  bindField('#billConsultFee', 'consultationFee');
+  bindField('#billOtherCharges', 'otherCharges');
+  bindField('#billDiscount', 'discount');
+  bindField('#billPayStatus', 'paymentStatus');
+  bindField('#billPayMethod', 'paymentMethod');
+  bindField('#billNotes', 'notes');
+
+  body.querySelectorAll('[data-bill-test-idx]').forEach((input) => {
+    input.addEventListener('input', (e) => {
+      const idx = Number(e.target.dataset.billTestIdx);
+      if (draft.invoice.testCharges[idx]) {
+        draft.invoice.testCharges[idx].amount = e.target.value;
+        updateConsultBillingTotalBadge();
+        renderLivePreview();
+      }
+    });
+  });
 }
 
 function renderConsultationPastReports() {
@@ -2687,6 +2978,7 @@ function bindConsultationEvents(container) {
       }
       draft.tests.push({ name: preset.name, instructions: preset.instructions, status: 'Ordered' });
       renderTestsBuilder();
+      renderConsultationBilling();
       renderLivePreview();
     })
   );
@@ -2694,6 +2986,7 @@ function bindConsultationEvents(container) {
   container.querySelector('#addTestRowBtn').addEventListener('click', () => {
     draft.tests.push({ name: '', instructions: '', status: 'Ordered' });
     renderTestsBuilder();
+    renderConsultationBilling();
     renderLivePreview();
   });
 
@@ -2815,6 +3108,9 @@ function renderTestsBuilder() {
       const idx = Number(e.target.dataset.idx);
       const field = e.target.dataset.testField;
       draft.tests[idx][field] = e.target.value;
+      if (field === 'name') {
+        renderConsultationBilling();
+      }
       renderLivePreview();
     });
   });
@@ -2823,6 +3119,7 @@ function renderTestsBuilder() {
     btn.addEventListener('click', () => {
       draft.tests.splice(Number(btn.dataset.removeTest), 1);
       renderTestsBuilder();
+      renderConsultationBilling();
       renderLivePreview();
     });
   });
@@ -3006,13 +3303,30 @@ function renderLivePreview() {
     ${
       draft.nextAppointmentAt
         ? `
-          <div style="padding:8px 10px;background:#f0fdfa;border:1px solid var(--primary-soft);border-radius:8px;font-size:12.5px;">
+          <div style="padding:8px 10px;background:#f0fdfa;border:1px solid var(--primary-soft);border-radius:8px;font-size:12.5px;margin-bottom:10px;">
             <strong>Next Appointment:</strong> ${escapeHtml(formatDateTime(draft.nextAppointmentAt))}
             ${draft.nextAppointmentNotes ? `<div style="color:var(--text-muted);">${escapeHtml(draft.nextAppointmentNotes)}</div>` : ''}
           </div>
         `
         : ''
     }
+    ${(() => {
+      const bill = computeDraftBillingSummary();
+      if (bill.totalAmount <= 0 && !draft.editingVisitId) return '';
+      return `
+        <div style="padding:8px 10px;background:var(--surface-alt);border:1px solid var(--border);border-radius:8px;font-size:12.5px;display:flex;justify-content:space-between;align-items:center;">
+          <div>
+            <strong>Bill Total: ${escapeHtml(formatCurrency(bill.totalAmount))}</strong>
+            <div style="font-size:11.5px;color:var(--text-muted);">
+              Consult: ${escapeHtml(formatCurrency(bill.consultationFee))}${
+                bill.testsTotal > 0 ? ` · Tests: ${escapeHtml(formatCurrency(bill.testsTotal))}` : ''
+              }
+            </div>
+          </div>
+          <span class="badge ${bill.paymentStatus === 'Paid' ? 'badge-green' : 'badge-amber'}">${escapeHtml(bill.paymentStatus)}</span>
+        </div>
+      `;
+    })()}
   `;
 }
 
@@ -3065,6 +3379,12 @@ async function saveDraftConsultation(container) {
 
     const nextApptIso = draft.nextAppointmentAt ? new Date(draft.nextAppointmentAt).toISOString() : '';
     const wasEditingId = draft.editingVisitId;
+    const billSummary = computeDraftBillingSummary();
+    const shouldSaveInvoice =
+      billSummary.totalAmount > 0 ||
+      billSummary.consultationFee > 0 ||
+      billSummary.paymentStatus === 'Paid' ||
+      Boolean(wasEditingId && getClinicVisits().find((v) => v.id === wasEditingId)?.invoice);
 
     const visitPayload = {
       disease: draft.disease,
@@ -3076,6 +3396,7 @@ async function saveDraftConsultation(container) {
       uploadedRxId: draft.uploadedRx ? draft.uploadedRx.id : null,
       tests: cleanTests,
       medicines: cleanMeds,
+      ...(shouldSaveInvoice ? { invoice: billSummary } : {}),
     };
 
     const visit = wasEditingId
@@ -3237,6 +3558,7 @@ function renderVisits(container) {
                     <th>Disease / Diagnosis</th>
                     <th>Required Tests</th>
                     <th>Medicines &amp; Instructions</th>
+                    <th>Billing &amp; Status</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
@@ -3311,6 +3633,33 @@ function renderVisits(container) {
                             }
                           </td>
                           <td>
+                            ${
+                              v.invoice
+                                ? `
+                                  <div style="font-weight:700;font-size:14px;">${escapeHtml(formatCurrency(v.invoice.totalAmount))}</div>
+                                  <div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(v.invoice.invoiceNumber)}</div>
+                                  <button
+                                    class="badge ${v.invoice.paymentStatus === 'Paid' ? 'badge-green' : 'badge-amber'}"
+                                    style="border:none;cursor:pointer;margin-top:5px;"
+                                    title="Click to toggle Paid / Pending"
+                                    data-toggle-invoice="${escapeHtml(v.id)}"
+                                  >
+                                    ${escapeHtml(v.invoice.paymentStatus)} · ${escapeHtml(v.invoice.paymentMethod)}
+                                  </button>
+                                  <div style="display:flex;gap:5px;margin-top:6px;">
+                                    <button class="btn btn-secondary btn-sm" data-open-receipt="${escapeHtml(v.id)}">Receipt</button>
+                                    <button class="btn btn-secondary btn-sm" data-edit-invoice="${escapeHtml(v.id)}">Bill</button>
+                                  </div>
+                                `
+                                : `
+                                  <span style="font-size:12px;color:var(--text-muted);">No bill yet</span>
+                                  <div style="margin-top:6px;">
+                                    <button class="btn btn-secondary btn-sm" data-edit-invoice="${escapeHtml(v.id)}">+ Create Bill</button>
+                                  </div>
+                                `
+                            }
+                          </td>
+                          <td>
                             <div style="display:flex;flex-direction:column;gap:5px;">
                               <button class="btn btn-primary btn-sm" data-open-visit="${escapeHtml(v.id)}">Print / View Rx</button>
                               <button class="btn btn-secondary btn-sm" data-doc-chat="${escapeHtml(v.id)}">
@@ -3350,6 +3699,22 @@ function renderVisits(container) {
   );
   container.querySelectorAll('[data-open-visit]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.openVisit))
+  );
+  container.querySelectorAll('[data-open-receipt]').forEach((btn) =>
+    btn.addEventListener('click', () => openVisitReceiptModal(btn.dataset.openReceipt))
+  );
+  container.querySelectorAll('[data-edit-invoice]').forEach((btn) =>
+    btn.addEventListener('click', () => openInvoiceEditorModal(btn.dataset.editInvoice))
+  );
+  container.querySelectorAll('[data-toggle-invoice]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      try {
+        const updated = await saveVisitInvoice(btn.dataset.toggleInvoice, {}, 'PATCH');
+        showToast(`Invoice marked ${updated.paymentStatus}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    })
   );
   container.querySelectorAll('[data-doc-chat]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitChatModal(btn.dataset.docChat, 'doctor'))
@@ -3859,6 +4224,7 @@ function openPatientHistoryModal(patientId) {
                       </div>
                       <div style="display:flex;gap:6px;flex-wrap:wrap;">
                         <button class="btn btn-secondary btn-sm" data-modal-chat="${escapeHtml(v.id)}">Q&amp;A (${(v.messages || []).length})</button>
+                        <button class="btn btn-secondary btn-sm" data-modal-bill="${escapeHtml(v.id)}">${v.invoice ? 'Receipt / Bill' : '+ Bill'}</button>
                         <button class="btn btn-secondary btn-sm" data-modal-edit-visit="${escapeHtml(v.id)}">Edit</button>
                         <button class="btn btn-secondary btn-sm" data-modal-reschedule="${escapeHtml(v.id)}">Reschedule</button>
                         <button class="btn btn-secondary btn-sm" data-modal-rx="${escapeHtml(v.id)}">Print / View Rx</button>
@@ -3914,6 +4280,14 @@ function openPatientHistoryModal(patientId) {
                         : ''
                     }
                     ${
+                      v.invoice
+                        ? `<div style="font-size:12.5px;margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                            <strong>Invoice (${escapeHtml(v.invoice.invoiceNumber)}):</strong> ${escapeHtml(formatCurrency(v.invoice.totalAmount))}
+                            <span class="badge ${v.invoice.paymentStatus === 'Paid' ? 'badge-green' : 'badge-amber'}">${escapeHtml(v.invoice.paymentStatus)}</span>
+                          </div>`
+                        : ''
+                    }
+                    ${
                       v.uploadedRx
                         ? `<div style="margin-top:8px;"><span class="badge badge-blue">Uploaded Rx: ${escapeHtml(v.uploadedRx.name)}</span></div>`
                         : ''
@@ -3960,6 +4334,13 @@ function openPatientHistoryModal(patientId) {
   );
   document.querySelectorAll('[data-modal-chat]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitChatModal(btn.dataset.modalChat, 'doctor'))
+  );
+  document.querySelectorAll('[data-modal-bill]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const v = getClinicVisits().find((item) => item.id === btn.dataset.modalBill);
+      if (v?.invoice) openVisitReceiptModal(v.id);
+      else if (v) openInvoiceEditorModal(v.id);
+    })
   );
   document.querySelectorAll('[data-modal-rx]').forEach((btn) =>
     btn.addEventListener('click', () => openVisitRxModal(btn.dataset.modalRx))
@@ -4098,6 +4479,279 @@ function openVisitRxModal(visitId) {
     bloodGroup: '—',
   };
   renderPrintableRxModal(clinic, patient, visit);
+}
+
+function openVisitReceiptModal(visitId) {
+  const clinic = getActiveClinic();
+  const visit = getClinicVisits().find((v) => v.id === visitId);
+  if (!visit) return;
+  if (!visit.invoice) {
+    openInvoiceEditorModal(visitId);
+    return;
+  }
+  const patient = getPatientById(visit.patientId) || {
+    fullName: 'Unknown Patient',
+    age: '—',
+    gender: '—',
+    phone: '—',
+  };
+  renderPrintableReceiptModal(clinic, patient, visit, true);
+}
+
+function openInvoiceEditorModal(visitId) {
+  const visit = getClinicVisits().find((v) => v.id === visitId);
+  if (!visit) return;
+  const patient = getPatientById(visit.patientId);
+  const inv = visit.invoice || {
+    consultationFee: 500,
+    testCharges: (visit.tests || []).map((t) => ({ testName: t.name, amount: 0 })),
+    otherCharges: 0,
+    discount: 0,
+    paymentStatus: 'Pending',
+    paymentMethod: 'Cash',
+    notes: '',
+  };
+
+  const existingTestChargesMap = new Map(
+    (inv.testCharges || []).map((tc) => [tc.testName.toLowerCase(), tc.amount])
+  );
+  const mergedTestCharges = (visit.tests || []).map((t) => ({
+    testName: t.name,
+    amount: existingTestChargesMap.get(t.name.toLowerCase()) ?? 0,
+  }));
+  for (const tc of inv.testCharges || []) {
+    if (!mergedTestCharges.some((m) => m.testName.toLowerCase() === tc.testName.toLowerCase())) {
+      mergedTestCharges.push(tc);
+    }
+  }
+
+  openModal(`
+    <div class="modal-card" style="max-width:600px;">
+      <div class="modal-header">
+        <strong>${visit.invoice ? `Edit Bill · ${escapeHtml(visit.invoice.invoiceNumber)}` : 'Create Visit Invoice'}</strong>
+        <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">
+          <strong>${escapeHtml(patient ? patient.fullName : 'Patient')}</strong> · ${escapeHtml(visit.disease)} (${escapeHtml(formatDate(visit.visitDate))})
+        </div>
+        <form id="invoiceEditorForm" class="form-grid">
+          <div class="field">
+            <label for="ieConsultFee">Consultation Fee (₹)</label>
+            <input id="ieConsultFee" type="number" min="0" step="10" required value="${escapeHtml(String(inv.consultationFee ?? 0))}" />
+          </div>
+          <div class="field">
+            <label for="ieOther">Other Charges (₹)</label>
+            <input id="ieOther" type="number" min="0" step="10" value="${escapeHtml(String(inv.otherCharges ?? 0))}" />
+          </div>
+          <div class="field">
+            <label for="ieDiscount">Discount (₹)</label>
+            <input id="ieDiscount" type="number" min="0" step="10" value="${escapeHtml(String(inv.discount ?? 0))}" />
+          </div>
+          <div class="field">
+            <label for="ieStatus">Payment Status</label>
+            <select id="ieStatus">
+              <option ${inv.paymentStatus === 'Pending' ? 'selected' : ''}>Pending</option>
+              <option ${inv.paymentStatus === 'Paid' ? 'selected' : ''}>Paid</option>
+            </select>
+          </div>
+          ${
+            mergedTestCharges.length > 0
+              ? `
+                <div class="span-2" style="padding:10px 12px;background:var(--surface-alt);border:1px solid var(--border);border-radius:8px;">
+                  <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:8px;">Lab Test Charges</div>
+                  <div class="form-grid">
+                    ${mergedTestCharges
+                      .map(
+                        (tc, idx) => `
+                        <div class="field">
+                          <label>${escapeHtml(tc.testName)} (₹)</label>
+                          <input type="number" min="0" step="10" data-ie-test="${idx}" value="${escapeHtml(String(tc.amount ?? 0))}" />
+                        </div>
+                      `
+                      )
+                      .join('')}
+                  </div>
+                </div>
+              `
+              : ''
+          }
+          <div class="field">
+            <label for="ieMethod">Payment Method</label>
+            <select id="ieMethod">
+              ${['Cash', 'UPI', 'Card', 'Insurance', 'Online']
+                .map((m) => `<option ${inv.paymentMethod === m ? 'selected' : ''}>${m}</option>`)
+                .join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="ieNotes">Receipt Notes</label>
+            <input id="ieNotes" type="text" placeholder="e.g., Paid at reception" value="${escapeHtml(inv.notes || '')}" />
+          </div>
+          <div class="span-2" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:6px;padding-top:10px;border-top:1px solid var(--border);">
+            <strong id="ieTotalPreview" style="font-size:16px;color:var(--primary-ink);">Total: —</strong>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+              <button type="submit" class="btn btn-primary">Save &amp; View Receipt</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  `);
+
+  const calcTotal = () => {
+    const cf = Math.max(0, Number(document.getElementById('ieConsultFee').value) || 0);
+    const oc = Math.max(0, Number(document.getElementById('ieOther').value) || 0);
+    const dc = Math.max(0, Number(document.getElementById('ieDiscount').value) || 0);
+    let tt = 0;
+    document.querySelectorAll('[data-ie-test]').forEach((el) => {
+      tt += Math.max(0, Number(el.value) || 0);
+    });
+    const total = Math.max(0, cf + tt + oc - dc);
+    document.getElementById('ieTotalPreview').textContent = `Total: ${formatCurrency(total)}`;
+  };
+  calcTotal();
+  document.getElementById('invoiceEditorForm').addEventListener('input', calcTotal);
+
+  document.getElementById('invoiceEditorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const testCharges = mergedTestCharges.map((tc, idx) => {
+      const input = document.querySelector(`[data-ie-test="${idx}"]`);
+      return {
+        testName: tc.testName,
+        amount: Math.max(0, Number(input?.value) || 0),
+      };
+    });
+    try {
+      await saveVisitInvoice(
+        visitId,
+        {
+          consultationFee: Math.max(0, Number(document.getElementById('ieConsultFee').value) || 0),
+          testCharges,
+          otherCharges: Math.max(0, Number(document.getElementById('ieOther').value) || 0),
+          discount: Math.max(0, Number(document.getElementById('ieDiscount').value) || 0),
+          paymentStatus: document.getElementById('ieStatus').value,
+          paymentMethod: document.getElementById('ieMethod').value,
+          notes: document.getElementById('ieNotes').value.trim(),
+        },
+        'PUT'
+      );
+      showToast('Invoice saved!');
+      openVisitReceiptModal(visitId);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+function renderPrintableReceiptModal(clinic, patient, visit, canEdit = false) {
+  const inv = visit.invoice;
+  if (!inv) return;
+
+  openModal(`
+    <div class="modal-card">
+      <div class="modal-header no-print">
+        <strong>Medical Bill &amp; Payment Receipt</strong>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${canEdit ? `<button class="btn btn-secondary btn-sm" id="editReceiptBtn">Edit Bill</button>` : ''}
+          <button class="btn btn-primary btn-sm" id="printReceiptBtn">Print / Save PDF</button>
+          <button class="btn btn-secondary btn-sm" data-close-modal>Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="rx-sheet receipt-sheet">
+          <div class="rx-header">
+            <div>
+              <div class="rx-clinic-name">${escapeHtml(clinic.name)}</div>
+              <div style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(clinic.address || '')} · ${escapeHtml(clinic.phone || '')}</div>
+            </div>
+            <div style="text-align:right;">
+              <div style="font-size:15px;font-weight:800;">OFFICIAL RECEIPT</div>
+              <div style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(inv.invoiceNumber)}</div>
+              <div style="margin-top:4px;">
+                <span class="badge ${inv.paymentStatus === 'Paid' ? 'badge-green' : 'badge-amber'}">
+                  ${escapeHtml(inv.paymentStatus.toUpperCase())}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="rx-patient-strip">
+            <div><strong>Patient:</strong> ${escapeHtml(patient.fullName)}</div>
+            <div><strong>Phone:</strong> ${escapeHtml(patient.phone)}</div>
+            <div><strong>Doctor:</strong> ${escapeHtml(visit.doctor?.name || clinic.doctorName)}</div>
+            <div><strong>Visit Date:</strong> ${escapeHtml(formatDate(visit.visitDate))}</div>
+          </div>
+
+          <div style="font-size:13px;margin-bottom:10px;">
+            <strong>Diagnosis / Consultation:</strong> ${escapeHtml(visit.disease)}
+          </div>
+
+          <table style="border:1px solid var(--border);margin-bottom:12px;">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Description</th>
+                <th style="text-align:right;">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>1</td>
+                <td>Doctor Consultation Fee</td>
+                <td style="text-align:right;font-weight:600;">${escapeHtml(formatCurrency(inv.consultationFee))}</td>
+              </tr>
+              ${(inv.testCharges || [])
+                .map(
+                  (tc, idx) => `
+                  <tr>
+                    <td>${idx + 2}</td>
+                    <td>Lab Test: ${escapeHtml(tc.testName)}</td>
+                    <td style="text-align:right;font-weight:600;">${escapeHtml(formatCurrency(tc.amount))}</td>
+                  </tr>
+                `
+                )
+                .join('')}
+              ${
+                inv.otherCharges > 0
+                  ? `<tr>
+                      <td>${(inv.testCharges || []).length + 2}</td>
+                      <td>Other / Procedure Charges</td>
+                      <td style="text-align:right;font-weight:600;">${escapeHtml(formatCurrency(inv.otherCharges))}</td>
+                    </tr>`
+                  : ''
+              }
+              ${
+                inv.discount > 0
+                  ? `<tr>
+                      <td>—</td>
+                      <td>Discount</td>
+                      <td style="text-align:right;color:var(--success);font-weight:600;">-${escapeHtml(formatCurrency(inv.discount))}</td>
+                    </tr>`
+                  : ''
+              }
+              <tr style="background:var(--surface-alt);">
+                <td colspan="2" style="font-weight:800;font-size:15px;">Total Payable</td>
+                <td style="text-align:right;font-weight:800;font-size:16px;color:var(--primary-ink);">${escapeHtml(formatCurrency(inv.totalAmount))}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12.5px;color:var(--text-muted);flex-wrap:wrap;">
+            <div>
+              <strong>Payment Method:</strong> ${escapeHtml(inv.paymentMethod)}
+              ${inv.paidAt ? ` · <strong>Paid On:</strong> ${escapeHtml(formatDateTime(inv.paidAt))}` : ''}
+            </div>
+            ${inv.notes ? `<div><strong>Note:</strong> ${escapeHtml(inv.notes)}</div>` : ''}
+          </div>
+        </div>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('printReceiptBtn')?.addEventListener('click', () => window.print());
+  document.getElementById('editReceiptBtn')?.addEventListener('click', () => openInvoiceEditorModal(visit.id));
 }
 
 function renderPrintableRxModal(clinic, patient, visit) {

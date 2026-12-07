@@ -685,6 +685,21 @@ export async function toggleVisitTestStatus(visitId, testId) {
   return updated;
 }
 
+export async function saveVisitInvoice(visitId, payload, method = 'PUT') {
+  const data = await apiRequest(`/api/visits/${encodeURIComponent(visitId)}/invoice`, {
+    method,
+    body: JSON.stringify(payload || {}),
+  });
+  state = {
+    ...state,
+    visits: state.visits.map((v) =>
+      v.id === visitId ? { ...v, invoice: data.invoice } : v
+    ),
+  };
+  notify();
+  return data.invoice;
+}
+
 export async function requestPatientAppointment(payload) {
   const data = await apiRequest('/api/patient/appointments', {
     method: 'POST',

@@ -1323,3 +1323,155 @@ test('Follow-Up Q&A Chat per visit and SSE Live Sync events', async () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Billing, Receipts & Invoices: fees, test charges, Paid/Pending sync & tenant isolation', async () => {
+  const utils = await import('../public/js/utils.js');
+  assert.ok(utils.formatCurrency(1450).includes('1,450'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-billing-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = createDatabase(dbPath);
+
+  try {
+    const aaravLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'aarav@citycare.demo', password: 'demo1234' },
+    });
+    const aaravCookie = extractCookie(aaravLogin.headers, 'carepulse_session');
+
+    const priyaLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'priya@sunrise.demo', password: 'demo1234' },
+    });
+    const priyaCookie = extractCookie(priyaLogin.headers, 'carepulse_session');
+
+    const rohanLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patient/auth/login',
+      body: { email: 'rohan@patient.demo', password: 'demo1234' },
+    });
+    const rohanCookie = extractCookie(rohanLogin.headers, 'carepulse_patient_session');
+
+    // 1. Demo invoice on vis_1 visible to both doctor & patient
+    const rohanDash0 = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: rohanCookie,
+    });
+    assert.equal(rohanDash0.status, 200);
+    const vis1Pat = rohanDash0.json.visits.find((v) => v.id === 'vis_1');
+    assert.equal(vis1Pat.invoice.totalAmount, 1450);
+    assert.equal(vis1Pat.invoice.paymentStatus, 'Pending');
+
+    // Open SSE stream for Rohan
+    const patSse = openMockSse({ db, uploadsDir, url: '/api/patient/events', cookie: rohanCookie });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 2. Doctor creates a new visit with itemized invoice
+    const createVisitRes = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits',
+      cookie: aaravCookie,
+      body: {
+        patientId: 'pat_rohan',
+        disease: 'Allergic Bronchitis',
+        tests: [{ name: 'Complete Blood Count (CBC)', instructions: 'Morning', status: 'Ordered' }],
+        invoice: {
+          consultationFee: 500,
+          testCharges: [{ testName: 'Complete Blood Count (CBC)', amount: 300 }],
+          otherCharges: 100,
+          discount: 50,
+          paymentStatus: 'Pending',
+          paymentMethod: 'UPI',
+          notes: 'Reception desk bill',
+        },
+      },
+    });
+    assert.equal(createVisitRes.status, 201);
+    const newVisitId = createVisitRes.json.visit.id;
+    assert.equal(createVisitRes.json.visit.invoice.totalAmount, 850);
+    assert.equal(createVisitRes.json.visit.invoice.paymentStatus, 'Pending');
+    assert.ok(createVisitRes.json.visit.invoice.invoiceNumber.startsWith('INV-'));
+
+    // 3. Another clinic cannot edit CityCare's invoice
+    const forbiddenPatch = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${newVisitId}/invoice`,
+      cookie: priyaCookie,
+      body: { paymentStatus: 'Paid' },
+    });
+    assert.equal(forbiddenPatch.status, 404);
+
+    // 4. Doctor toggles payment status Pending -> Paid via PATCH
+    const togglePaid = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${newVisitId}/invoice`,
+      cookie: aaravCookie,
+      body: {},
+    });
+    assert.equal(togglePaid.status, 200);
+    assert.equal(togglePaid.json.invoice.paymentStatus, 'Paid');
+    assert.equal(togglePaid.json.invoice.totalAmount, 850);
+    assert.ok(togglePaid.json.invoice.paidAt);
+    assert.ok(patSse.text.includes('"resource":"invoices"'));
+
+    // 5. Doctor updates invoice charges via PUT
+    const updateInv = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PUT',
+      url: `/api/visits/${newVisitId}/invoice`,
+      cookie: aaravCookie,
+      body: {
+        consultationFee: 600,
+        testCharges: [{ testName: 'Complete Blood Count (CBC)', amount: 400 }],
+        otherCharges: 0,
+        discount: 0,
+        paymentStatus: 'Paid',
+        paymentMethod: 'Card',
+        notes: 'Settled by card',
+      },
+    });
+    assert.equal(updateInv.status, 200);
+    assert.equal(updateInv.json.invoice.totalAmount, 1000);
+    assert.equal(updateInv.json.invoice.paymentMethod, 'Card');
+
+    // 6. Patient Portal dashboard reflects updated invoice & receipt data
+    const rohanDash1 = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'GET',
+      url: '/api/patient/dashboard',
+      cookie: rohanCookie,
+    });
+    assert.equal(rohanDash1.status, 200);
+    const updatedPatVisit = rohanDash1.json.visits.find((v) => v.id === newVisitId);
+    assert.equal(updatedPatVisit.invoice.totalAmount, 1000);
+    assert.equal(updatedPatVisit.invoice.paymentStatus, 'Paid');
+    assert.equal(updatedPatVisit.invoice.paymentMethod, 'Card');
+    assert.equal(updatedPatVisit.invoice.testCharges[0].amount, 400);
+
+    patSse.close();
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
