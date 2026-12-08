@@ -655,6 +655,19 @@ export async function updateVisit(visitId, payload) {
   return data.visit;
 }
 
+export async function updateVisitVitals(visitId, vitals) {
+  const data = await apiRequest(`/api/visits/${encodeURIComponent(visitId)}/vitals`, {
+    method: 'PATCH',
+    body: JSON.stringify({ vitals }),
+  });
+  state = {
+    ...state,
+    visits: state.visits.map((v) => (v.id === visitId ? data.visit : v)),
+  };
+  notify();
+  return data.visit;
+}
+
 export async function deleteVisit(visitId) {
   await apiRequest(`/api/visits/${encodeURIComponent(visitId)}`, {
     method: 'DELETE',

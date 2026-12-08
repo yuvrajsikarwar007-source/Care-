@@ -1548,3 +1548,329 @@ test('Vitals History Charts: extractVitalsHistory and renderVitalsChartsHtml par
   assert.match(chartsHtml, /<polyline/);
   assert.match(chartsHtml, /Latest: 118\/76/);
 });
+
+test('Real Role-Based Permissions (admin / doctor / staff): clinic settings, patients, consultations, vitals & billing', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carepulse-rbac-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = createDatabase(dbPath);
+
+  try {
+    // 1. Admin logs in (demo seeded admin for CityCare Clinic)
+    const adminLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'aarav@citycare.demo', password: 'demo1234' },
+    });
+    assert.equal(adminLogin.status, 200);
+    assert.equal(adminLogin.json.user.role, 'admin');
+    const adminCookie = extractCookie(adminLogin.headers, 'carepulse_session');
+
+    // 2. Admin creates a doctor member and a staff member
+    const createDoctor = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/clinic/team',
+      cookie: adminCookie,
+      body: {
+        name: 'Dr. Kavita Rao',
+        email: 'kavita@citycare.demo',
+        password: 'password123',
+        role: 'doctor',
+        specialization: 'Pediatrics',
+      },
+    });
+    assert.equal(createDoctor.status, 201);
+    assert.equal(createDoctor.json.member.role, 'doctor');
+
+    const createStaff = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/clinic/team',
+      cookie: adminCookie,
+      body: {
+        name: 'Nurse Neha Verma',
+        email: 'neha@citycare.demo',
+        password: 'password123',
+        role: 'staff',
+      },
+    });
+    assert.equal(createStaff.status, 201);
+    assert.equal(createStaff.json.member.role, 'staff');
+
+    const docLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'kavita@citycare.demo', password: 'password123' },
+    });
+    assert.equal(docLogin.status, 200);
+    const docCookie = extractCookie(docLogin.headers, 'carepulse_session');
+
+    const staffLogin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/auth/login',
+      body: { email: 'neha@citycare.demo', password: 'password123' },
+    });
+    assert.equal(staffLogin.status, 200);
+    const staffCookie = extractCookie(staffLogin.headers, 'carepulse_session');
+
+    // 3. Only admin can PATCH /api/clinic or POST /api/clinic/team
+    const docClinicPatch = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: '/api/clinic',
+      cookie: docCookie,
+      body: { name: 'Hacked Clinic Name' },
+    });
+    assert.equal(docClinicPatch.status, 403);
+
+    const staffClinicPatch = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: '/api/clinic',
+      cookie: staffCookie,
+      body: { plan: 'Enterprise' },
+    });
+    assert.equal(staffClinicPatch.status, 403);
+
+    const docTeamPost = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/clinic/team',
+      cookie: docCookie,
+      body: { name: 'X', email: 'x@citycare.demo', password: 'password123', role: 'staff' },
+    });
+    assert.equal(docTeamPost.status, 403);
+
+    const adminClinicPatch = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: '/api/clinic',
+      cookie: adminCookie,
+      body: { phone: '+91 98201 99999' },
+    });
+    assert.equal(adminClinicPatch.status, 200);
+    assert.equal(adminClinicPatch.json.clinic.phone, '+91 98201 99999');
+
+    // 4. Staff CAN register & edit patients and check-in queue, CANNOT delete patients
+    const staffCreatePat = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/patients',
+      cookie: staffCookie,
+      body: {
+        fullName: 'Vikram Joshi',
+        age: 41,
+        gender: 'Male',
+        phone: '+91 97000 12345',
+        bloodGroup: 'A+',
+        allergies: 'None known',
+      },
+    });
+    assert.equal(staffCreatePat.status, 201);
+    const vikramId = staffCreatePat.json.patient.id;
+
+    const staffPatchPat = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/patients/${vikramId}`,
+      cookie: staffCookie,
+      body: { allergies: 'Aspirin' },
+    });
+    assert.equal(staffPatchPat.status, 200);
+    assert.equal(staffPatchPat.json.patient.allergies, 'Aspirin');
+
+    const staffWalkin = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/appointments',
+      cookie: staffCookie,
+      body: {
+        patientId: vikramId,
+        status: 'Checked In',
+        requestType: 'Walk-in',
+        reason: 'BP checkup',
+      },
+    });
+    assert.equal(staffWalkin.status, 201);
+    assert.ok(staffWalkin.json.appointment.queueNumber >= 1);
+
+    const staffDeletePat = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'DELETE',
+      url: `/api/patients/${vikramId}`,
+      cookie: staffCookie,
+    });
+    assert.equal(staffDeletePat.status, 403);
+
+    // 5. Staff CANNOT create consultations, upload Rx, reply as doctor, or delete visits
+    const staffCreateVisit = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits',
+      cookie: staffCookie,
+      body: { patientId: vikramId, disease: 'Hypertension' },
+    });
+    assert.equal(staffCreateVisit.status, 403);
+
+    const staffUploadRx = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/uploads',
+      cookie: staffCookie,
+      body: { name: 'rx.png', type: 'image/png', dataUrl: 'data:image/png;base64,iVBORw0KGgo=' },
+    });
+    assert.equal(staffUploadRx.status, 403);
+
+    // 6. Doctor CAN create consultations and reply to Q&A
+    const docCreateVisit = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: '/api/visits',
+      cookie: docCookie,
+      body: {
+        patientId: vikramId,
+        disease: 'Essential Hypertension',
+        symptoms: 'Mild headache',
+        tests: [{ name: 'Lipid Profile', instructions: 'Fasting' }],
+        medicines: [
+          {
+            name: 'Amlodipine 5mg',
+            dosage: '1 Tablet',
+            frequency: 'Once daily (Morning)',
+            howToTake: 'After food',
+            duration: '30 days',
+          },
+        ],
+      },
+    });
+    assert.equal(docCreateVisit.status, 201);
+    const visitId = docCreateVisit.json.visit.id;
+
+    const docReply = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/visits/${visitId}/messages`,
+      cookie: docCookie,
+      body: { message: 'Check BP twice weekly.' },
+    });
+    assert.equal(docReply.status, 201);
+
+    // 7. Staff CANNOT edit diagnosis/medicines or send Q&A reply or delete visit
+    const staffEditDiagnosis = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}`,
+      cookie: staffCookie,
+      body: { disease: 'Changed by staff' },
+    });
+    assert.equal(staffEditDiagnosis.status, 403);
+
+    const staffMsg = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'POST',
+      url: `/api/visits/${visitId}/messages`,
+      cookie: staffCookie,
+      body: { message: 'Staff clinical reply' },
+    });
+    assert.equal(staffMsg.status, 403);
+
+    const staffDelVisit = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'DELETE',
+      url: `/api/visits/${visitId}`,
+      cookie: staffCookie,
+    });
+    assert.equal(staffDelVisit.status, 403);
+
+    // 8. Staff CAN enter/update vitals and billing/invoices
+    const staffVitals = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}/vitals`,
+      cookie: staffCookie,
+      body: { vitals: { bp: '138/86', temp: '98.4°F', pulse: '76 bpm', spo2: '99%' } },
+    });
+    assert.equal(staffVitals.status, 200);
+    assert.equal(staffVitals.json.visit.vitals.bp, '138/86');
+    assert.equal(staffVitals.json.visit.vitals.spo2, '99%');
+
+    const staffVitalsViaVisitPatch = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}`,
+      cookie: staffCookie,
+      body: { vitals: { bp: '132/84', temp: '98.6°F', pulse: '74 bpm', spo2: '99%' } },
+    });
+    assert.equal(staffVitalsViaVisitPatch.status, 200);
+    assert.equal(staffVitalsViaVisitPatch.json.visit.vitals.bp, '132/84');
+
+    const staffCreateBill = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PUT',
+      url: `/api/visits/${visitId}/invoice`,
+      cookie: staffCookie,
+      body: {
+        consultationFee: 600,
+        testCharges: [{ testName: 'Lipid Profile', amount: 450 }],
+        paymentStatus: 'Pending',
+        paymentMethod: 'UPI',
+      },
+    });
+    assert.equal(staffCreateBill.status, 200);
+    assert.equal(staffCreateBill.json.invoice.totalAmount, 1050);
+
+    const staffMarkPaid = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}/invoice`,
+      cookie: staffCookie,
+      body: { paymentStatus: 'Paid', paymentMethod: 'UPI' },
+    });
+    assert.equal(staffMarkPaid.status, 200);
+    assert.equal(staffMarkPaid.json.invoice.paymentStatus, 'Paid');
+
+    // 9. Doctor CAN update clinical diagnosis and delete visit
+    const docEditVisit = await invokeApi({
+      db,
+      uploadsDir,
+      method: 'PATCH',
+      url: `/api/visits/${visitId}`,
+      cookie: docCookie,
+      body: { notes: 'Continue Amlodipine and low-salt diet.' },
+    });
+    assert.equal(docEditVisit.status, 200);
+    assert.equal(docEditVisit.json.visit.notes, 'Continue Amlodipine and low-salt diet.');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

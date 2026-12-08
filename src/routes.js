@@ -1390,6 +1390,9 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
     }
 
     if (pathname === '/api/clinic' && method === 'PATCH') {
+      if (ctx.user.role !== 'admin') {
+        return sendJson(res, 403, { error: 'Only clinic admins can update clinic settings or SaaS plan.' });
+      }
       const body = await readJsonBody(req);
       const next = {
         name: body.name !== undefined ? String(body.name).trim() || ctx.clinic.name : ctx.clinic.name,
@@ -1529,6 +1532,9 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       }
 
       if (method === 'DELETE') {
+        if (!['admin', 'doctor'].includes(ctx.user.role)) {
+          return sendJson(res, 403, { error: 'Only doctors or clinic admins can delete patient records.' });
+        }
         db.prepare('DELETE FROM patients WHERE id = ? AND clinic_id = ?').run(patientId, clinicId);
         emitClinicAndLinkedPatient(db, clinicId, existing.patient_account_id, 'patients');
         return sendJson(res, 200, { ok: true, id: patientId });
@@ -1583,6 +1589,9 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
     }
 
     if (pathname === '/api/visits' && method === 'POST') {
+      if (!['admin', 'doctor'].includes(ctx.user.role)) {
+        return sendJson(res, 403, { error: 'Only doctors or clinic admins can create clinical consultations.' });
+      }
       const body = await readJsonBody(req);
       const patientId = String(body.patientId || '').trim();
       const disease = String(body.disease || '').trim();
@@ -1664,6 +1673,29 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       return sendJson(res, 201, { visit });
     }
 
+    const visitVitalsMatch = pathname.match(/^\/api\/visits\/([^/]+)\/vitals$/);
+    if (visitVitalsMatch && (method === 'PATCH' || method === 'PUT')) {
+      const visitId = decodeURIComponent(visitVitalsMatch[1]);
+      const existing = db
+        .prepare('SELECT id, patient_id FROM visits WHERE id = ? AND clinic_id = ?')
+        .get(visitId, clinicId);
+      if (!existing) {
+        return sendJson(res, 404, { error: 'Consultation visit not found in your clinic workspace.' });
+      }
+      const body = await readJsonBody(req);
+      const rawVitals = body.vitals !== undefined ? body.vitals : body;
+      const vitals = normalizeVitals(rawVitals);
+      db.prepare('UPDATE visits SET vitals_json = ? WHERE id = ? AND clinic_id = ?').run(
+        JSON.stringify(vitals),
+        visitId,
+        clinicId
+      );
+      const updatedRow = db.prepare('SELECT * FROM visits WHERE id = ? AND clinic_id = ?').get(visitId, clinicId);
+      const [visit] = hydrateVisits(db, clinicId, [updatedRow]);
+      emitSyncForClinicPatientId(db, clinicId, existing.patient_id, 'visits');
+      return sendJson(res, 200, { visit });
+    }
+
     const visitMatch = pathname.match(/^\/api\/visits\/([^/]+)$/);
     if (visitMatch && (method === 'PATCH' || method === 'DELETE')) {
       const visitId = decodeURIComponent(visitMatch[1]);
@@ -1675,12 +1707,32 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
       }
 
       if (method === 'DELETE') {
+        if (!['admin', 'doctor'].includes(ctx.user.role)) {
+          return sendJson(res, 403, { error: 'Only doctors or clinic admins can delete consultations.' });
+        }
         db.prepare('DELETE FROM visits WHERE id = ? AND clinic_id = ?').run(visitId, clinicId);
         emitSyncForClinicPatientId(db, clinicId, existing.patient_id, 'visits');
         return sendJson(res, 200, { ok: true, id: visitId });
       }
 
       const body = await readJsonBody(req);
+      if (ctx.user.role === 'staff') {
+        const clinicalKeys = [
+          'disease',
+          'symptoms',
+          'notes',
+          'nextAppointmentAt',
+          'nextAppointmentNotes',
+          'uploadedRxId',
+          'tests',
+          'medicines',
+        ];
+        if (clinicalKeys.some((k) => body[k] !== undefined)) {
+          return sendJson(res, 403, {
+            error: 'Staff can only enter vitals and billing. Only doctors or admins can edit diagnoses or prescriptions.',
+          });
+        }
+      }
       const disease =
         body.disease !== undefined ? String(body.disease || '').trim() : existing.disease;
       if (!disease) {
@@ -1770,6 +1822,9 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
 
     const visitMessageMatch = pathname.match(/^\/api\/visits\/([^/]+)\/messages$/);
     if (visitMessageMatch && method === 'POST') {
+      if (!['admin', 'doctor'].includes(ctx.user.role)) {
+        return sendJson(res, 403, { error: 'Only doctors or clinic admins can reply to clinical Q&A.' });
+      }
       const visitId = decodeURIComponent(visitMessageMatch[1]);
       const visitRow = db
         .prepare('SELECT id, patient_id FROM visits WHERE id = ? AND clinic_id = ?')
@@ -2007,6 +2062,9 @@ async function handleApiRequest(req, res, { db, uploadsDir }) {
     }
 
     if (pathname === '/api/uploads' && method === 'POST') {
+      if (!['admin', 'doctor'].includes(ctx.user.role)) {
+        return sendJson(res, 403, { error: 'Only doctors or clinic admins can upload clinic prescriptions.' });
+      }
       const body = await readJsonBody(req);
       const saved = saveUploadedBase64File({
         uploadsDir,
